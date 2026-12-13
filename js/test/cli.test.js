@@ -10,7 +10,7 @@ import { canonicalJson } from "../src/canonical.js";
 import { run, USAGE } from "../src/cli.js";
 import { readSiteDirectory } from "../src/filesystem.js";
 import { verifySite } from "../src/render.js";
-import { fixtureCatalog } from "./support.js";
+import { fixtureCatalog, withHelperVersion } from "./support.js";
 
 const main = fileURLToPath(new URL("../src/main.js", import.meta.url));
 
@@ -53,7 +53,37 @@ test("reports deterministic help and rejects invalid invocations", async () => {
   assert.deepEqual(await run([]), { status: 2, stderr: `error: command is required\n${USAGE}\n`, stdout: "" });
   assert.deepEqual(await run(["unknown"]), { status: 2, stderr: `error: unknown command\n${USAGE}\n`, stdout: "" });
   assert.deepEqual(await run(["verify", "one"]), { status: 2, stderr: `error: verify requires 2 arguments\n${USAGE}\n`, stdout: "" });
+  assert.deepEqual(await run(["check-transition", "one"]), { status: 2, stderr: `error: check-transition requires 2 arguments\n${USAGE}\n`, stdout: "" });
   assert.deepEqual(await run([null]), { status: 2, stderr: `error: arguments must be strings\n${USAGE}\n`, stdout: "" });
+});
+
+test("check-transition accepts an unchanged catalog and refuses a dropped or rewritten version", async (t) => {
+  const { root } = await fixturePaths(t);
+  const accepted = join(root, "accepted.json");
+  const unchanged = join(root, "unchanged.json");
+  const dropped = join(root, "dropped.json");
+  const rewritten = join(root, "rewritten.json");
+  const catalog = withHelperVersion(fixtureCatalog().catalog);
+  const drop = structuredClone(catalog);
+  const dropEntry = drop.packages.find((entry) => entry.name === "@scope/helper");
+  dropEntry.versions = dropEntry.versions.filter((record) => record.version !== "1.2.3");
+  const rewrite = structuredClone(catalog);
+  rewrite.packages.find((entry) => entry.name === "@scope/helper").versions[0].source.sha256 = "e".repeat(64);
+  for (const [path, value] of [[accepted, catalog], [unchanged, catalog], [dropped, drop], [rewritten, rewrite]]) {
+    await writeFile(path, canonicalJson(value), { mode: 0o644 });
+    await chmod(path, 0o644);
+  }
+
+  assert.deepEqual(await run(["check-transition", accepted, accepted]), success("ok command=check-transition packages=2 versions=3\n"));
+  assert.deepEqual(await run(["check-transition", accepted, unchanged]), success("ok command=check-transition packages=2 versions=3\n"));
+  const droppedResult = await run(["check-transition", accepted, dropped]);
+  assert.equal(droppedResult.status, 1);
+  assert.equal(droppedResult.stdout, "");
+  assert.equal(droppedResult.stderr, "error: catalog transition refused: @scope/helper@1.2.3 is absent from the candidate catalog\n");
+  const rewrittenResult = await run(["check-transition", accepted, rewritten]);
+  assert.equal(rewrittenResult.status, 1);
+  assert.equal(rewrittenResult.stdout, "");
+  assert.equal(rewrittenResult.stderr, "error: catalog transition refused: @scope/helper@1.2.3 differs from its admitted entry\n");
 });
 
 test("checks,renders,and verifies one local staged publication", async (t) => {

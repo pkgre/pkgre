@@ -54,6 +54,8 @@ export const ARCHIVE_STORE_INCOMPLETE = failure("archive-store-incomplete", "loc
 export const SNAPSHOT_INVALID = failure("snapshot-invalid", "candidate");
 /** The candidate's catalog file is not JSON. */
 export const CANDIDATE_CATALOG_INVALID = failure("candidate-catalog-invalid", "candidate");
+/** The candidate catalog drops or rewrites a version the accepted catalog admits. */
+export const CATALOG_TRANSITION_REFUSED = failure("catalog-transition-refused", "candidate");
 /** The accepted catalog cannot be loaded again, which it was before. */
 export const ACCEPTED_CATALOG_UNLOADABLE = failure("accepted-catalog-unloadable", "local");
 /** The accepted-ref record could not be written, fsynced or renamed. */
