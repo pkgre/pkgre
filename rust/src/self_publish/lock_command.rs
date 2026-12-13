@@ -238,7 +238,7 @@ pub(super) fn unrecorded_releases(
         for identity in &identities {
             ensure!(
                 !identity.removed,
-                "the catalog removed {} {}, whose archive it no longer retains, so it cannot be derived; only an active identity can be",
+                "the catalog removed {} {}, so it cannot be derived; derivation and publication need an active identity, even though its archive stays downloadable",
                 identity.name,
                 identity.version
             );

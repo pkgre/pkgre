@@ -59,7 +59,7 @@ impl ArtifactMap {
         let actual_archives = read_object_names(&archive_root, "crate")?;
         ensure!(
             actual_archives == strict_archives || actual_archives == legacy_archives,
-            "object set below {} differs from generated locks; expected the strict Git-only set or exact legacy all-active set",
+            "object set below {} differs from generated locks; expected the strict retained set or exact legacy all-active set",
             archive_root.display()
         );
         let uses_legacy_archives = actual_archives != strict_archives;

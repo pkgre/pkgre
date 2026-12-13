@@ -173,7 +173,9 @@ pub fn build_snapshot(
 /// Returns one hash-verified archive body for a body-mode `/v1/...` route.
 ///
 /// A retained route, active or removed, reuses the snapshot's own retained bytes, which the
-/// projection already hash-verified; crates.io redirects read the content-addressed archive store.
+/// projection already hash-verified; a crates.io redirect reads the content-addressed archive store
+/// unless the snapshot already retains an object of its digest, of an active or a removed identity,
+/// whose projected body is the same verified archive and is served instead.
 ///
 /// # Errors
 ///
@@ -252,6 +254,7 @@ mod tests {
     use super::*;
     use crate::artifact::sha256_bytes;
     use crate::http_response::evaluate_request;
+    use crate::shared_digest;
 
     const FIXTURE_SHA256: &str = "d5d2ce2cf86fafcb52400677c6f020ce096132deb45a24d5535e98149b0baacc";
     const FIXTURE: &[u8] = include_bytes!(concat!(
@@ -456,6 +459,90 @@ mod tests {
                 Some((path.clone(), location))
             })
             .collect()
+    }
+
+    /// Requires a redirect route's `Location`, and returns it.
+    fn location(snapshot: &Snapshot, path: &str) -> String {
+        let response = evaluate_request(path.as_bytes(), "GET", &[], &snapshot.routes);
+        assert_eq!(response.status(), 302, "{path}");
+        let header = response
+            .headers()
+            .iter()
+            .find(|header| header.name() == "Location")
+            .unwrap_or_else(|| panic!("redirect route {path} answers without a Location"));
+        header.value().to_owned()
+    }
+
+    /// A crates.io redirect route whose digest a retained identity shares is served from the
+    /// catalog's own body in body mode, active or removed, and never from the archive store.
+    #[test]
+    fn a_crates_io_redirect_route_sharing_a_retained_object_is_served_from_the_catalog() {
+        let temp = TempDir::new("pkgre-serve-shared-digest");
+        let root = shared_digest::build(temp.path(), None);
+        let digest = shared_digest::digest();
+        let bytes = shared_digest::archive();
+        let store = temp.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let route = format!("/v1/main/shared-archive/1.0.0/{digest}");
+        let object = format!("/crates/{digest}.crate");
+
+        // While `staging` retains the object, body mode already answers `main`'s crates.io
+        // redirect route from the catalog's own bytes.
+        let snapshot = build_snapshot(
+            &root,
+            DeliveryMode::Body,
+            Some(&store),
+            None,
+            ProjectionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.counts(), (6, 3, 0));
+        let response = evaluate_request(route.as_bytes(), "GET", &[], &snapshot.routes);
+        assert_eq!(response.status(), 200, "{route}");
+        assert_eq!(response.body(), Some(bytes.as_slice()), "{route}");
+
+        // Both identities are removed; the removed retained route still holds the object, so the
+        // removed redirect route is still served from the catalog with the store empty.
+        shared_digest::remove(&root, &[shared_digest::MAIN, shared_digest::STAGING]);
+        let snapshot = build_snapshot(
+            &root,
+            DeliveryMode::Body,
+            Some(&store),
+            None,
+            ProjectionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.counts(), (6, 3, 0));
+        let response = evaluate_request(route.as_bytes(), "GET", &[], &snapshot.routes);
+        assert_eq!(response.status(), 200, "{route}");
+        assert_eq!(response.body(), Some(bytes.as_slice()), "{route}");
+        let response = evaluate_request(object.as_bytes(), "GET", &[], &snapshot.routes);
+        assert_eq!(response.status(), 200, "{object}");
+        assert_eq!(response.body(), Some(bytes.as_slice()), "{object}");
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+        // Redirect delivery keeps both redirects as they were: `main` keeps its crates.io
+        // redirect, whose `Location` is the upstream archive rather than the route's recorded
+        // `downloads.json` URL, and `staging` redirects to its own object.
+        let origin = fixture_origin();
+        let snapshot = build_snapshot(
+            &root,
+            DeliveryMode::Redirect,
+            None,
+            Some(&origin),
+            ProjectionLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.counts(), (6, 1, 2));
+        assert_eq!(
+            location(&snapshot, &route),
+            "https://static.crates.io/crates/shared-archive/1.0.0/download"
+        );
+        let staging_route = format!("/v1/staging/shared-archive/1.0.0/{digest}");
+        assert_eq!(
+            location(&snapshot, &staging_route),
+            format!("https://rust.pkg.re{object}")
+        );
     }
 
     #[test]

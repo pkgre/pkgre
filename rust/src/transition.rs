@@ -110,8 +110,10 @@ impl fmt::Display for RejectReason {
 /// must be retained with immutable evidence including its admission binding and category, an
 /// identity's state may change only from `active` to `removed`, every crates.io identity new since
 /// the accepted catalog must be bound to an admission batch that is new in the candidate, accepted
-/// category rules and package-name homes must not move or disappear, and every retained body must
-/// be present with a matching SHA-256.
+/// category rules and package-name homes must not move or disappear, and every active retained
+/// identity's body must be present with a matching SHA-256. A removed identity's retained body is
+/// not part of this check: the serving origin refuses such a candidate when its snapshot fails to
+/// build instead.
 ///
 /// # Errors
 ///
@@ -330,9 +332,9 @@ fn verify_identities(accepted: &Catalog, candidate: &Catalog) -> Result<(), Reje
 /// Returns whether one lifecycle step is the only state change a candidate may make.
 ///
 /// A successful removal turns an accepted `active` identity into a `removed` tombstone: its
-/// retained archive and download route keep serving the version, and its retained index row
-/// renders as yanked. Every other state change, reactivation included, is a mutation of immutable
-/// evidence.
+/// download route and rendered index row remain, the row renders as yanked, and a retained route
+/// also keeps and serves its archive body, while a crates.io redirect route has no body of its own.
+/// Every other state change, reactivation included, is a mutation of immutable evidence.
 fn permitted_state(accepted: PackageState, candidate: PackageState) -> bool {
     accepted == candidate
         || (accepted == PackageState::Active && candidate == PackageState::Removed)

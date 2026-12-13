@@ -320,9 +320,9 @@ runs the offline checks above on the result before it writes, so it never writes
 that `self-publish-check` refuses, and it writes the file atomically.
 
 - A run with nothing to derive changes nothing and says so.
-- An identity the catalog removed cannot be derived, because the catalog no longer retains
-  its archive; it needs an entry, which only a release could add while the identity was
-  active.
+- An identity the catalog removed cannot be derived, because derivation and publication need an
+  active identity, even though the removed identity's archive stays downloadable; it needs an
+  entry, which only a release could add while the identity was active.
 - A crate added to a tag that `crates-io.lock` already records is refused:a release tag
   publishes the crates of its commit, so only a new version can add one.
 - An identity from a tag that is not a release tag is skipped, because it predates the

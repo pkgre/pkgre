@@ -359,7 +359,7 @@ fn check_release(
     for identity in identities {
         ensure!(
             !identity.removed,
-            "the catalog removed {} {}, whose archive it no longer retains, so the release cannot be checked; only an active identity can be",
+            "the catalog removed {} {}, so the release cannot be checked; derivation and publication need an active identity, even though its archive stays downloadable",
             identity.name,
             identity.version
         );
