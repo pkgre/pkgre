@@ -157,7 +157,8 @@ Cargo has no universal registry allowlist and cannot enforce pkg.re categories:a
 
 ## Operational controls
 
-- Protect `main`; require CI + review; never force-push/bypass; minimize workflow permissions; pin actions/tooling by full SHA.
+- Protect `main`:pull requests only, branches up to date; never force-push/bypass; minimal workflow permissions.
+- Require checks that a pull request cannot change:an Actions event policy that admits no event whose workflow a pull request or a branch supplies; a required check whose workflow, scripts and tooling pin come from the default branch, with the pull request's tree read as data; every change to the checks reviewed as code, since the check it must pass is still the old one; actions and tooling pinned by full commit SHA, the tooling at a commit on the tooling repository's default branch.
 - Keep catalog public + provenance-free:no consumer names, private paths/manifests/lockfiles/discovery output, credentials, or tokens.
 - Keep transient manifests/inspections/logs outside `registry/`; `update-apply` copies final manifest + generates lock atomically.
 - Treat declarations, locks, downloads, objects, and admissions as security-sensitive; reject hand edits/unexplained churn.

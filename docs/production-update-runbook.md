@@ -1,6 +1,6 @@
 # Production mirror-admission runbook
 
-Purpose:execute one live crates.io mirror batch against the schema-5 root `main` registry in `pkgre/rust` with the exact `pkgre-rust` revision pinned by the catalog's main-branch `Validate registry` workflow; retain every admitted mirror archive in the catalog's content-addressed object store; update the exact generated download catalog in the same transaction; leave one complete registry-index PR unmerged for curator review.
+Purpose:execute one live crates.io mirror batch against the schema-5 root `main` registry in `pkgre/rust` with the exact `pkgre-rust` revision pinned by the catalog's main-branch `Check pull request` workflow (`.github/workflows/checks.yml`); retain every admitted mirror archive in the catalog's content-addressed object store; update the exact generated download catalog in the same transaction; leave one complete registry-index PR unmerged for curator review.
 
 The production registry declares `delivery = "retained"`:`update-apply` stores each admitted mirror archive once as `objects/crates/<sha256>.crate`, its schema-2 download route carries `{"delivery":{"delivery":"retained","path":"main/objects/crates/<sha256>.crate"}}`, and the rendered site publishes that body at `crates/<sha256>.crate`. A `redirect` registry stores no mirror archive and its routes carry the exact checksum-bound router URL instead, so its step-8 checks would differ.
 
@@ -19,7 +19,7 @@ umask 077
 CATALOG_REPO=/absolute/path/to/pkgre-rust
 TOOL_REPO=/absolute/path/to/pkgre
 CATALOG_DIR="$CATALOG_REPO/registry"
-PAGES_WORKFLOW=.github/workflows/pages.yml
+CHECKS_WORKFLOW=.github/workflows/checks.yml
 BATCH="$(date -u +%F)-bulk"
 BRANCH="registry/$BATCH"
 
@@ -35,7 +35,7 @@ test "$(git -C "$CATALOG_REPO" rev-parse HEAD)" = "$(git -C "$CATALOG_REPO" rev-
 test -z "$(git -C "$CATALOG_REPO" status --porcelain=v1 --untracked-files=all)"
 CATALOG_BASE="$(git -C "$CATALOG_REPO" rev-parse origin/main^{commit})"
 
-INDEXER_REV="$(git -C "$CATALOG_REPO" show "$CATALOG_BASE:$PAGES_WORKFLOW" | sed -n 's/^[[:space:]]*ref:[[:space:]]*\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' | LC_ALL=C sort -u)"
+INDEXER_REV="$(git -C "$CATALOG_REPO" show "$CATALOG_BASE:$CHECKS_WORKFLOW" | sed -n 's/^[[:space:]]*ref:[[:space:]]*\([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' | LC_ALL=C sort -u)"
 test "$(printf '%s\n' "$INDEXER_REV" | grep -c .)" -eq 1
 printf '%s\n' "$INDEXER_REV" | grep -Eq '^[0-9a-f]{40}$'
 git -C "$TOOL_REPO" fetch origin "$INDEXER_REV"
