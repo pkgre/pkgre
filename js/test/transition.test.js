@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 import { canonicalNpmArchiveUrl, validateCatalog } from "../src/catalog.js";
-import { verifyCatalogTransition } from "../src/transition.js";
+import { CatalogTransitionError, verifyCatalogTransition } from "../src/transition.js";
 import { archiveDigests, fixtureCatalog, packageArchive, withHelperVersion } from "./support.js";
 
 const fixture = fixtureCatalog();
@@ -104,7 +104,8 @@ test("a dropped version is refused, naming the package and the version", () => {
   });
   assert.throws(
     () => verifyCatalogTransition(accepted, candidate),
-    (error) => error.message === "catalog transition refused: @scope/helper@1.2.3 is absent from the candidate catalog",
+    (error) => error instanceof CatalogTransitionError
+      && error.message === "catalog transition refused: @scope/helper@1.2.3 is absent from the candidate catalog",
   );
 });
 
@@ -115,7 +116,8 @@ test("a dropped package is refused, naming the package and the version", () => {
   });
   assert.throws(
     () => verifyCatalogTransition(accepted, candidate),
-    (error) => error.message === "catalog transition refused: pkgre-js@0.1.0 is absent from the candidate catalog",
+    (error) => error instanceof CatalogTransitionError
+      && error.message === "catalog transition refused: pkgre-js@0.1.0 is absent from the candidate catalog",
   );
 });
 
@@ -160,7 +162,8 @@ test("each rewrite of an admitted version entry is refused", () => {
     const candidate = candidateOf(accepted, mutate);
     assert.throws(
       () => verifyCatalogTransition(accepted, candidate),
-      (error) => error.message === `catalog transition refused: ${identity} differs from its admitted entry`,
+      (error) => error instanceof CatalogTransitionError
+        && error.message === `catalog transition refused: ${identity} differs from its admitted entry`,
       label,
     );
   }

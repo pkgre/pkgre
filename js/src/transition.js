@@ -1,6 +1,21 @@
 import { canonicalJson, packageIdentity } from "./canonical.js";
 
 /**
+ * One refusal of a catalog transition: the candidate drops or rewrites a version
+ * the accepted catalog admits.
+ *
+ * It is a verdict on the candidate, not a failed comparison: the watcher reports
+ * this type as `catalog-transition-refused` and any other exception of the
+ * comparison as an internal error of its own.
+ */
+export class CatalogTransitionError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CatalogTransitionError";
+  }
+}
+
+/**
  * Refuses a candidate catalog that drops or rewrites a version the accepted
  * catalog admits.
  *
@@ -15,8 +30,8 @@ import { canonicalJson, packageIdentity } from "./canonical.js";
  * @param {object} accepted validated accepted catalog
  * @param {object} candidate validated candidate catalog
  * @returns {void}
- * @throws {Error} naming the package and version of the first admitted identity
- *   that the candidate holds not at all, or with another entry
+ * @throws {CatalogTransitionError} naming the package and version of the first
+ *   admitted identity that the candidate holds not at all, or with another entry
  */
 export function verifyCatalogTransition(accepted, candidate) {
   const successors = new Map();
@@ -30,10 +45,10 @@ export function verifyCatalogTransition(accepted, candidate) {
       const identity = packageIdentity(entry.name, record.version);
       const successor = successors.get(identity);
       if (successor === undefined) {
-        throw new Error(`catalog transition refused: ${identity} is absent from the candidate catalog`);
+        throw new CatalogTransitionError(`catalog transition refused: ${identity} is absent from the candidate catalog`);
       }
       if (canonicalJson(successor) !== canonicalJson(record)) {
-        throw new Error(`catalog transition refused: ${identity} differs from its admitted entry`);
+        throw new CatalogTransitionError(`catalog transition refused: ${identity} differs from its admitted entry`);
       }
     }
   }

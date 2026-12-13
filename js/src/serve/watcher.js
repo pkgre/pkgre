@@ -67,18 +67,17 @@ import { verifyCatalogTransition } from "../transition.js";
 import {
   ACCEPTED_CATALOG_UNLOADABLE,
   CATALOG_PATH_INVALID,
-  CATALOG_TRANSITION_REFUSED,
   failureForAncestry,
   failureForCatalogParse,
   failureForObjectState,
   failureForShowFailure,
   failureForSnapshotError,
+  failureForTransitionError,
   INTERNAL_ERROR,
   isRetryable,
   MATERIALIZATION_FAILED,
   PERSISTENCE_FAILED,
   retryDelaySeconds,
-  SNAPSHOT_INVALID,
 } from "./refusal.js";
 import { buildServeSnapshot } from "./snapshot.js";
 import { installSnapshot, installWatcherView } from "./web.js";
@@ -834,14 +833,24 @@ export class AcceptedRefWatcher {
     try {
       validateCatalog(candidateCatalog);
     } catch (error) {
-      this.emit("info", "watcher rejected candidate catalog", { error: errorMessage(error) });
-      return { failure: SNAPSHOT_INVALID, snapshot: null, validity: "invalid" };
+      const failure = failureForSnapshotError(error);
+      if (failure.class === "candidate") {
+        this.emit("info", "watcher rejected candidate catalog", { error: errorMessage(error) });
+      } else {
+        this.warn("watcher rejected candidate catalog", error);
+      }
+      return { failure, snapshot: null, validity: "invalid" };
     }
     try {
       verifyCatalogTransition(acceptedCatalog, candidateCatalog);
     } catch (error) {
-      this.emit("info", "watcher refused candidate catalog transition", { error: errorMessage(error) });
-      return { failure: CATALOG_TRANSITION_REFUSED, snapshot: null, validity: "invalid" };
+      const failure = failureForTransitionError(error);
+      if (failure.class === "candidate") {
+        this.emit("info", "watcher refused candidate catalog transition", { error: errorMessage(error) });
+      } else {
+        this.warn("watcher catalog transition comparison failed", error);
+      }
+      return { failure, snapshot: null, validity: "invalid" };
     }
     try {
       const snapshot = await buildServeSnapshot(candidateCatalog, this.archiveStore, this.delivery, candidateCommit);

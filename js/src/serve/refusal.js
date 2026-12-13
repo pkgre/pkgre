@@ -9,6 +9,7 @@
  * one is retried; the candidate's and the unclassified ones stay suppressed.
  */
 
+import { CatalogTransitionError } from "../transition.js";
 import { ArchiveStoreError } from "./snapshot.js";
 
 /** Seconds of the first retry wait after one local failure. */
@@ -139,6 +140,20 @@ export function failureForSnapshotError(error) {
   if (error instanceof ArchiveStoreError) return ARCHIVE_STORE_INCOMPLETE;
   if (error instanceof Error && error.constructor === Error) return SNAPSHOT_INVALID;
   return INTERNAL_ERROR;
+}
+
+/**
+ * Classifies one failed catalog transition comparison.
+ *
+ * Only the comparison's own refusal is a verdict on the candidate. Any other
+ * exception, such as a `TypeError` while reading or serializing an entry, is a
+ * fault of this process that another attempt of the same commit cannot repair,
+ * so it is reported as an internal error and stays suppressed like one.
+ * @param {unknown} error what `verifyCatalogTransition` threw
+ * @returns {{class: string, code: string}} classified failure
+ */
+export function failureForTransitionError(error) {
+  return error instanceof CatalogTransitionError ? CATALOG_TRANSITION_REFUSED : INTERNAL_ERROR;
 }
 
 /**
