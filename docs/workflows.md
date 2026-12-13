@@ -297,7 +297,7 @@ Self-publication normally uses prior immutable Rust indexer release. A schema/bo
 ## Remove version/tag
 
 1. Remove exact version/tag from array; retain key in original registry/category.
-2. Run `lock`.
+2. Run `lock`. A removal that strands an active dependent is refused here and by `check`: an active identity whose normal or build dependency (optional and target-specific edges included, dev-dependencies excluded) matches no active version of its routed home package, while at least one removed version of that package matches. Remove that dependent in the same change, or add a version of its dependency the requirement accepts.
 3. Verify only intended packages become `active→removed`; rows remain; a retained archive stays committed and downloadable; a `redirect` mirror archive set remains empty.
 4. Rendered history retains `yanked = true`; reactivation forbidden.
 5. Run `check`, no-op `lock`, render, `verify`, `verify-monotonic`; commit.

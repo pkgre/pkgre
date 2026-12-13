@@ -12,6 +12,7 @@ use tracing::warn;
 
 use crate::artifact::{ArtifactMap, sha256_bytes};
 use crate::category::CategoryId;
+use crate::check::validate_no_stranded_dependents;
 use crate::download::{DOWNLOAD_CATALOG_FILE, DownloadCatalog, MAX_DOWNLOAD_CATALOG_BYTES};
 use crate::import;
 use crate::index::IndexRecord;
@@ -1154,12 +1155,14 @@ fn validate_existing_objects_and_rows(catalog: &Catalog, policy: &Policy) -> Res
     }
     let (artifacts, uses_legacy_archives) = ArtifactMap::load_for_update(catalog)?;
     validate_routed_rows(catalog, policy, &artifacts)?;
+    validate_no_stranded_dependents(catalog, &artifacts)?;
     Ok(uses_legacy_archives)
 }
 
 fn validate_strict_objects_and_rows(catalog: &Catalog, policy: &Policy) -> Result<()> {
     let artifacts = ArtifactMap::load(catalog)?;
-    validate_routed_rows(catalog, policy, &artifacts)
+    validate_routed_rows(catalog, policy, &artifacts)?;
+    validate_no_stranded_dependents(catalog, &artifacts)
 }
 
 /// Verifies the routed row hash and dependency edges of every locked identity.
