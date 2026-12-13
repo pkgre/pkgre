@@ -268,11 +268,11 @@ fn check_transition_accepts_a_locked_removal_and_rejects_later_mutation() {
         "lock must record the removed identity"
     );
     assert!(
-        !candidate
+        candidate
             .join("objects/crates")
             .join(format!("{archive}.crate"))
-            .exists(),
-        "lock must drop the unshared retained archive"
+            .is_file(),
+        "lock must keep the removed identity's retained archive"
     );
     check_transition(&accepted, &candidate).expect("a locked removal must be a valid successor");
 

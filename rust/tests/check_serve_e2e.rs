@@ -1,32 +1,15 @@
 //! Integration tests of `pkgre-rust check-serve`, which run the binary on frozen catalogs.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const FIXTURE_SHA256: &str = "d5d2ce2cf86fafcb52400677c6f020ce096132deb45a24d5535e98149b0baacc";
-const FIXTURE: &[u8] = include_bytes!("fixtures/rust-current-catalog-d778238.tar.gz");
+#[allow(dead_code)]
+mod support;
 
-/// Direct dependency names of the fixture's three first-party Git tags.
-///
-/// The reduced catalog below declares them as empty reservations, because every routed dependency
-/// edge of a locked package needs a declared home and the mirrors that would provide one are gone.
-const RESERVED_DEPENDENCIES: [&str; 11] = [
-    "anyhow",
-    "flate2",
-    "nix",
-    "semver",
-    "serde",
-    "serde_json",
-    "sha2",
-    "toml",
-    "toml_edit",
-    "tracing",
-    "tracing-subscriber",
-];
+use support::{extract_fixture, locked_field, retained_catalog};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -49,148 +32,6 @@ fn failure_message(output: &Output) -> String {
                 .map(|(_, message)| message.to_owned())
         })
         .unwrap_or_else(|| panic!("no logged failure in {error}"))
-}
-
-/// Extracts the frozen catalog and returns its catalog root.
-fn extract_fixture(destination: &Path) -> PathBuf {
-    assert_eq!(pkgre_rust::artifact::sha256_bytes(FIXTURE), FIXTURE_SHA256);
-    let archive = destination.with_extension("tar.gz");
-    fs::write(&archive, FIXTURE).unwrap();
-    fs::create_dir(destination).unwrap();
-    let status = Command::new("tar")
-        .arg("--extract")
-        .arg("--gzip")
-        .arg("--file")
-        .arg(&archive)
-        .arg("--directory")
-        .arg(destination)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    fs::remove_file(&archive).unwrap();
-    destination.join("registry")
-}
-
-/// Builds a catalog whose every advertised archive is retained in the catalog itself.
-///
-/// The frozen production catalog retains only the three bodies of its first-party Git tags; every
-/// other route is a crates.io redirect whose archive no test has. Body delivery accepts a catalog
-/// without any stored archive only when the snapshot converts nothing, so the catalog is reduced
-/// to those three identities: the declaration drops the mirrors, the generated lock keeps only
-/// their blocks, and the unreferenced generated state is removed. `lock` then reconciles the
-/// declaration without fetching anything, because the recorded Git tags are unchanged.
-fn retained_catalog(parent: &Path, label: &str) -> PathBuf {
-    let root = extract_fixture(&parent.join(label));
-    write_retained_declaration(&root.join("main.toml"));
-    prune_generated_lock(&root.join("main.lock"));
-    fs::remove_dir_all(root.join("categories")).unwrap();
-    fs::remove_dir_all(root.join("admissions")).unwrap();
-    fs::remove_file(root.join("downloads.json")).unwrap();
-    prune_row_objects(&root);
-    run_lock(&root);
-    root
-}
-
-/// Writes the reduced declaration: the frozen catalog's three Git tags and their reserved homes.
-fn write_retained_declaration(path: &Path) {
-    let mut reserved = String::new();
-    for name in RESERVED_DEPENDENCIES {
-        writeln!(reserved, "{name} = []").unwrap();
-    }
-    fs::write(
-        path,
-        format!(
-            r#"schema = 5
-
-[registry]
-name = "main"
-index = "sparse+https://rust.pkg.re/"
-download = "https://dl.rust.pkg.re/v1/main/{{crate}}/{{version}}/{{sha256-checksum}}"
-cargo-version = "1.95.0"
-audience = "public"
-
-[categories.general]
-may-depend-on = ["main/general"]
-
-[categories.general.mirror]
-{reserved}
-[categories.pkgre]
-may-depend-on = ["main/general", "main/pkgre"]
-
-[categories.pkgre.publish.pkgre-indexer]
-git = "https://github.com/pkgre/pkgre"
-tags = ["indexer/v0.1.1", "indexer/v0.2.0", "indexer/v0.3.0"]
-"#
-        ),
-    )
-    .unwrap();
-}
-
-/// Keeps the header and the blocks of the frozen catalog's first-party Git tags in one lock.
-fn prune_generated_lock(lock: &Path) {
-    let text = fs::read_to_string(lock).unwrap();
-    let mut blocks = Vec::<String>::new();
-    for line in text.lines() {
-        if line.starts_with("[[") || blocks.is_empty() {
-            blocks.push(String::new());
-        }
-        let block = blocks.last_mut().unwrap();
-        block.push_str(line);
-        block.push('\n');
-    }
-    let kept = blocks
-        .into_iter()
-        .filter(|block| {
-            block.starts_with("schema = ")
-                || ((block.starts_with("[[names]]") || block.starts_with("[[packages]]"))
-                    && block.lines().any(|line| line == "name = \"pkgre-indexer\""))
-        })
-        .collect::<String>();
-    fs::write(lock, format!("{}\n", kept.trim_end())).unwrap();
-}
-
-/// Removes every row object the reduced lock no longer references.
-fn prune_row_objects(root: &Path) {
-    let lock = fs::read_to_string(root.join("main.lock")).unwrap();
-    let referenced = lock
-        .lines()
-        .filter_map(|line| line.strip_prefix("source-row-sha256 = \""))
-        .map(|value| value.strip_suffix('"').unwrap().to_owned())
-        .collect::<Vec<_>>();
-    let rows = root.join("objects/rows");
-    for entry in fs::read_dir(&rows).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        if !referenced
-            .iter()
-            .any(|sha256| name == format!("{sha256}.json"))
-        {
-            fs::remove_file(&path).unwrap();
-        }
-    }
-}
-
-/// Runs the real `lock` command, which must reconcile the reduced catalog without network access.
-fn run_lock(catalog: &Path) {
-    let output = command().arg("lock").arg(catalog).output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-}
-
-/// Returns one field's unquoted value from a locked package block.
-fn locked_field(lock: &str, name: &str, version: &str, field: &str) -> String {
-    let header = format!("[[packages]]\nname = {name:?}\nversion = {version:?}\n");
-    let start = lock
-        .find(&header)
-        .unwrap_or_else(|| panic!("locked package {name} {version} not found"));
-    let block = &lock[start + header.len()..];
-    let end = block.find("\n[[packages]]").unwrap_or(block.len());
-    let block = &block[..end];
-    let prefix = format!("{field} = \"");
-    let at = block
-        .find(&prefix)
-        .unwrap_or_else(|| panic!("locked package {name} {version} has no {field}"));
-    let value = &block[at + prefix.len()..];
-    value[..value.find('"').expect("locked field terminates")].to_owned()
 }
 
 #[test]
@@ -276,12 +117,12 @@ fn each_delivery_mode_fails_as_the_service_does_without_its_required_option() {
 }
 
 #[test]
-fn a_locked_removal_leaves_the_body_mode_snapshot_unbuildable_today() {
+fn a_locked_removal_keeps_the_archive_and_both_snapshots_serve_it() {
     let temporary = TemporaryDirectory::new("pkgre-check-serve-removal");
     let catalog = retained_catalog(temporary.path(), "retained");
 
     // Remove one Git tag the way the catalog's removal workflow does; `lock` records the
-    // tombstone and drops the retained archive the removed identity no longer shares.
+    // tombstone and keeps the retained archive its download route still serves.
     let declaration = catalog.join("main.toml");
     let declared = fs::read_to_string(&declaration).unwrap();
     let removed_tag = "\"indexer/v0.3.0\"";
@@ -301,15 +142,15 @@ fn a_locked_removal_leaves_the_body_mode_snapshot_unbuildable_today() {
         "crate-sha256",
     );
     assert!(
-        !catalog
+        catalog
             .join("objects/crates")
             .join(format!("{archive}.crate"))
-            .exists(),
-        "lock must drop the unshared retained archive"
+            .is_file(),
+        "lock must keep the removed identity's retained archive"
     );
 
-    // This pins today's body-delivery behavior for a removal rather than describing a desired
-    // one: the tombstone route stays, its archive is gone, and the snapshot demands a body.
+    // Body delivery serves the removed route from the catalog's own body, so an empty archive
+    // store no longer changes anything.
     let store = temporary.path().join("store");
     fs::create_dir(&store).unwrap();
     let body = command()
@@ -319,15 +160,17 @@ fn a_locked_removal_leaves_the_body_mode_snapshot_unbuildable_today() {
         .arg(format!("--archive-store={}", store.display()))
         .output()
         .unwrap();
-    let failure = failure_message(&body);
+    let log = stderr(&body);
+    assert!(body.status.success(), "{log}");
     assert!(
-        failure.starts_with(&format!(
-            "read body-mode archive for /v1/main/pkgre-indexer/0.3.0/{archive}"
-        )),
-        "{failure}"
+        log.contains(
+            "catalog builds a valid serving snapshot mode=\"body\" inline_routes=4 \
+             archive_routes=6 redirect_routes=0 routes=10"
+        ),
+        "the removed identity keeps its archive body route: {log}"
     );
 
-    // Redirect delivery keeps serving the tombstone, which the removal transition accepted.
+    // Redirect delivery keeps its route, which the projection still holds a body for.
     let redirect = command()
         .arg("check-serve")
         .arg(&catalog)
@@ -338,9 +181,15 @@ fn a_locked_removal_leaves_the_body_mode_snapshot_unbuildable_today() {
     let log = stderr(&redirect);
     assert!(redirect.status.success(), "{log}");
     assert!(
-        log.contains("archive_routes=2 redirect_routes=3"),
-        "the removed identity keeps its redirect route only: {log}"
+        log.contains("archive_routes=3 redirect_routes=3"),
+        "the removed identity keeps its redirect route and its object: {log}"
     );
+}
+
+/// Runs the real `lock` command on one catalog, requiring success.
+fn run_lock(catalog: &std::path::Path) {
+    let output = command().arg("lock").arg(catalog).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[test]
@@ -406,7 +255,7 @@ impl TemporaryDirectory {
         Self(path)
     }
 
-    fn path(&self) -> &Path {
+    fn path(&self) -> &std::path::Path {
         &self.0
     }
 }

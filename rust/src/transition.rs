@@ -110,8 +110,10 @@ impl fmt::Display for RejectReason {
 /// must be retained with immutable evidence including its admission binding and category, an
 /// identity's state may change only from `active` to `removed`, every crates.io identity new since
 /// the accepted catalog must be bound to an admission batch that is new in the candidate, accepted
-/// category rules and package-name homes must not move or disappear, and every retained body must
-/// be present with a matching SHA-256.
+/// category rules and package-name homes must not move or disappear, and every active retained
+/// identity's body must be present with a matching SHA-256. A removed identity's retained body is
+/// not part of this check: the serving origin refuses such a candidate when its snapshot fails to
+/// build instead.
 ///
 /// # Errors
 ///
@@ -329,9 +331,10 @@ fn verify_identities(accepted: &Catalog, candidate: &Catalog) -> Result<(), Reje
 
 /// Returns whether one lifecycle step is the only state change a candidate may make.
 ///
-/// A successful removal turns an accepted `active` identity into a `removed` tombstone, whose
-/// archive is no longer served and whose retained index row renders as yanked. Every other state
-/// change, reactivation included, is a mutation of immutable evidence.
+/// A successful removal turns an accepted `active` identity into a `removed` tombstone: its
+/// download route and rendered index row remain, the row renders as yanked, and a retained route
+/// also keeps and serves its archive body, while a crates.io redirect route has no body of its own.
+/// Every other state change, reactivation included, is a mutation of immutable evidence.
 fn permitted_state(accepted: PackageState, candidate: PackageState) -> bool {
     accepted == candidate
         || (accepted == PackageState::Active && candidate == PackageState::Removed)
@@ -750,8 +753,8 @@ mod tests {
         }
 
         /// Removes one Git publication the way `lock` does: the declaration no longer lists the
-        /// tag, the generated lock keeps the identity as a tombstone, and the removed identity's
-        /// archive is deleted because nothing else retains those bytes.
+        /// tag, and the generated lock keeps the identity as a tombstone together with the
+        /// archive its retained route keeps serving.
         fn remove_git_tag(
             &mut self,
             category: &'static str,
@@ -771,23 +774,14 @@ mod tests {
                 .position(|value| *value == tag)
                 .expect("fixture tag is declared");
             tags.remove(position);
-            let archive_sha256 = self.lock_identity_by(
+            self.lock_identity_by(
                 name,
                 |package| match &package.source {
                     LockedSource::GitTag { tag: locked, .. } => locked.as_str() == tag,
                     LockedSource::CratesIo {} => false,
                 },
-                |package| {
-                    package.state = PackageState::Removed;
-                    package.crate_sha256.clone()
-                },
+                |package| package.state = PackageState::Removed,
             );
-            fs::remove_file(
-                self.root
-                    .join("objects/crates")
-                    .join(format!("{archive_sha256}.crate")),
-            )
-            .expect("fixture Git archive is retained");
         }
 
         /// Applies `update` to the locked identity `name` `version`.

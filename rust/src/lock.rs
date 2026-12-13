@@ -1330,12 +1330,11 @@ fn stage_catalog(
         .approvals
         .iter()
         .filter(|approval| {
-            !approval.is_removed()
-                && retained_identities.contains(&(
-                    approval.registry.clone(),
-                    approval.name.clone(),
-                    approval.version.clone(),
-                ))
+            retained_identities.contains(&(
+                approval.registry.clone(),
+                approval.name.clone(),
+                approval.version.clone(),
+            ))
         })
         .map(|approval| approval.archive_sha256.as_str())
         .collect::<BTreeSet<_>>();
@@ -2719,6 +2718,81 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_removal_keeps_the_archive_and_its_download_route() {
+        let temporary = TemporaryDirectory::new("pkgre-lock-retained-removal");
+        let root = temporary.path().join("catalog");
+        write_retained_catalog(
+            &root,
+            "[mirror]\nretained-name = [\"1.0.0\", \"1.0.1\"]\n",
+            "",
+            "",
+        );
+        let resolver = FakeResolver::default();
+        reconcile_with(&root, &resolver, &FilesystemRenamer).unwrap();
+        let kept_before = locked_version(&root, "main", "retained-name", "1.0.0");
+        let removed_before = locked_version(&root, "main", "retained-name", "1.0.1");
+        let kept_archive = root
+            .join("objects/crates")
+            .join(format!("{}.crate", kept_before.crate_sha256));
+        let removed_archive = root
+            .join("objects/crates")
+            .join(format!("{}.crate", removed_before.crate_sha256));
+        let removed_row = root
+            .join("objects/rows")
+            .join(format!("{}.json", removed_before.source_row_sha256));
+        assert!(kept_archive.is_file());
+        assert!(removed_archive.is_file());
+        assert!(removed_row.is_file());
+
+        write_retained_catalog(&root, "[mirror]\nretained-name = [\"1.0.0\"]\n", "", "");
+        let summary = reconcile_with(&root, &resolver, &FilesystemRenamer).unwrap();
+        assert_eq!(summary.packages_removed, 1);
+        assert!(summary.changed);
+
+        // Only the state changed; the removed identity keeps its evidence and its archive.
+        let kept = locked_version(&root, "main", "retained-name", "1.0.0");
+        let removed = locked_version(&root, "main", "retained-name", "1.0.1");
+        assert_eq!(kept, kept_before, "the other version is untouched");
+        assert_eq!(removed.state, PackageState::Removed);
+        let mut active_form = removed.clone();
+        active_form.state = PackageState::Active;
+        assert_eq!(active_form, removed_before);
+        assert!(kept_archive.is_file());
+        assert!(
+            removed_archive.is_file(),
+            "a removed retained identity keeps its archive"
+        );
+        assert!(removed_row.is_file());
+
+        // Its download route still binds the identity to that retained object.
+        let downloads = DownloadCatalog::load_from_root(&root).unwrap();
+        let route = downloads
+            .routes
+            .iter()
+            .find(|route| route.version == Version::new(1, 0, 1))
+            .expect("the removed identity keeps its route");
+        assert_eq!(route.sha256, removed.crate_sha256);
+        match &route.delivery {
+            Delivery::Retained { path } => {
+                assert_eq!(path, &retained_object_path("main", &removed.crate_sha256));
+            }
+            Delivery::Redirect { .. } => panic!("a retained registry keeps a retained route"),
+        }
+
+        // The catalog and its rendered site accept the kept archive; the row renders yanked.
+        let catalog = Catalog::load(&root).unwrap();
+        ArtifactMap::load(&catalog).unwrap();
+        assert_rendered_retained_removal(&temporary, &catalog, "1.0.0", "1.0.1");
+
+        let removed_snapshot = snapshot(temporary.path());
+        assert_eq!(
+            reconcile_with(&root, &resolver, &FilesystemRenamer).unwrap(),
+            ReconcileSummary::default()
+        );
+        assert_eq!(snapshot(temporary.path()), removed_snapshot);
+    }
+
+    #[test]
     fn immutable_registry_and_routed_row_anchors_fail_before_resolution() {
         let temporary = TemporaryDirectory::new("pkgre-lock-anchors");
         let root = temporary.path().join("catalog");
@@ -3247,6 +3321,21 @@ mod tests {
     }
 
     fn write_catalog(root: &Path, general: &str, matrix: &str, pkgre: &str) {
+        write_catalog_with_delivery(root, "", general, matrix, pkgre);
+    }
+
+    /// Writes the same catalog with a retained-delivery registry declaration.
+    fn write_retained_catalog(root: &Path, general: &str, matrix: &str, pkgre: &str) {
+        write_catalog_with_delivery(root, "\ndelivery = \"retained\"", general, matrix, pkgre);
+    }
+
+    fn write_catalog_with_delivery(
+        root: &Path,
+        delivery: &str,
+        general: &str,
+        matrix: &str,
+        pkgre: &str,
+    ) {
         fs::create_dir_all(root).unwrap();
         let mut categories = String::new();
         categories.push_str(&mirror_category(
@@ -3285,7 +3374,13 @@ mod tests {
         categories
             .push_str("[categories.pkgre]\nmay-depend-on = [\"main/pkgre\", \"main/general\"]\n\n");
         categories.push_str(&pkgre);
-        write_registry(root, "main", &router_download_template("main"), &categories);
+        write_registry_with_delivery(
+            root,
+            "main",
+            &router_download_template("main"),
+            &categories,
+            delivery,
+        );
     }
 
     fn mirror_category(
@@ -3314,11 +3409,21 @@ mod tests {
     }
 
     fn write_registry(root: &Path, name: &str, download: &str, categories: &str) {
+        write_registry_with_delivery(root, name, download, categories, "");
+    }
+
+    fn write_registry_with_delivery(
+        root: &Path,
+        name: &str,
+        download: &str,
+        categories: &str,
+        delivery: &str,
+    ) {
         let index = crate::policy::canonical_registry_index(name);
         fs::write(
             root.join(format!("{name}.toml")),
             format!(
-                "schema = 5\n\n[registry]\nname = {name:?}\nindex = {index:?}\ndownload = {download:?}\naudience = \"public\"\ncargo-version = \"1.95.0\"\n\n{categories}"
+                "schema = 5\n\n[registry]\nname = {name:?}\nindex = {index:?}\ndownload = {download:?}\naudience = \"public\"{delivery}\ncargo-version = \"1.95.0\"\n\n{categories}"
             ),
         )
         .unwrap();
@@ -3330,6 +3435,16 @@ mod tests {
             .packages
             .into_iter()
             .find(|package| package.name == name)
+            .unwrap()
+    }
+
+    fn locked_version(root: &Path, registry: &str, name: &str, version: &str) -> LockedPackage {
+        let version = Version::parse(version).unwrap();
+        load_lock(&root.join(format!("{registry}.lock")))
+            .unwrap()
+            .packages
+            .into_iter()
+            .find(|package| package.name == name && package.version == version)
             .unwrap()
     }
 
@@ -3372,6 +3487,64 @@ mod tests {
             serde_json::from_slice(&fs::read(registry_site.join(index_path(name))).unwrap())
                 .unwrap();
         assert_eq!(row["yanked"], true);
+    }
+
+    /// Requires the rendered site to yank `removed` and to render both versions' retained bodies.
+    fn assert_rendered_retained_removal(
+        temporary: &TemporaryDirectory,
+        catalog: &Catalog,
+        kept: &str,
+        removed: &str,
+    ) {
+        let artifacts = ArtifactMap::load(catalog).unwrap();
+        let site = temporary.path().join("retained-removal-site");
+        crate::render::render(catalog, &artifacts, &site).unwrap();
+        let registry_site = site.join(
+            crate::policy::canonical_registry_route_base("main")
+                .trim_start_matches('/')
+                .trim_end_matches('/'),
+        );
+        let rows = fs::read_to_string(registry_site.join(index_path("retained-name"))).unwrap();
+        let yanked = |wanted: &str| {
+            let row = rows
+                .lines()
+                .find(|line| line.contains(&format!("\"vers\":\"{wanted}\"")))
+                .unwrap_or_else(|| panic!("rendered index row {wanted} not found"));
+            row.contains("\"yanked\":true")
+        };
+        assert!(!yanked(kept), "the kept version stays selectable");
+        assert!(
+            yanked(removed),
+            "the removed version stays visible as yanked"
+        );
+
+        for version in [kept, removed] {
+            let package = catalog
+                .approvals
+                .iter()
+                .find(|approval| {
+                    approval.name == "retained-name"
+                        && approval.version == Version::parse(version).unwrap()
+                })
+                .expect("both versions stay locked");
+            let body = site
+                .join("crates")
+                .join(format!("{}.crate", package.archive_sha256));
+            assert!(
+                body.is_file(),
+                "the rendered site must publish the retained body of {version}"
+            );
+            assert_eq!(
+                fs::read(&body).unwrap(),
+                fs::read(
+                    catalog
+                        .root
+                        .join("objects/crates")
+                        .join(format!("{}.crate", package.archive_sha256))
+                )
+                .unwrap()
+            );
+        }
     }
 
     #[derive(Default)]

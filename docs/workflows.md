@@ -298,10 +298,10 @@ Self-publication normally uses prior immutable Rust indexer release. A schema/bo
 
 1. Remove exact version/tag from array; retain key in original registry/category.
 2. Run `lock`.
-3. Verify only intended packages become `active→removed`; rows remain; an unshared retained archive disappears; a `redirect` mirror archive set remains empty.
+3. Verify only intended packages become `active→removed`; rows remain; a retained archive stays committed and downloadable; a `redirect` mirror archive set remains empty.
 4. Rendered history retains `yanked = true`; reactivation forbidden.
 5. Run `check`, no-op `lock`, render, `verify`, `verify-monotonic`; commit.
-6. The serving gate `check-transition` accepts exactly this removal, so the service reloads the merged commit and serves the tombstone at once: the retained row renders as yanked, the tombstone route stays, and every other route is unchanged. It refuses a reactivated identity and every other change.
+6. Two gates carry this removal to consumers: the serving gate `check-transition` accepts exactly this state change, and the serving origin publishes the commit only when the body-mode snapshot then builds from the catalog's own bodies, where a crates.io redirect route has no body of its own. The service therefore reloads the merged commit and serves the tombstone at once: the download route and yanked row remain, a retained route keeps and serves its archive, and every other route is unchanged. `check-transition` refuses a reactivated identity and every other change.
 
 Changing a package name's registry/category home, changing any locked identity's source/checksum, changing a retained Git publisher URL, deleting a required declaration key, or re-adding a removed identity fails before fetch.
 

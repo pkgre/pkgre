@@ -24,3 +24,10 @@ pub mod self_publish;
 pub mod serve;
 pub mod transition;
 pub mod update;
+
+/// A two-registry catalog whose retained routes share one object, for the object-store and
+/// serving tests; each test uses part of it.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/unit/shared_digest/mod.rs"]
+pub(crate) mod shared_digest;

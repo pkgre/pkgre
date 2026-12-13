@@ -5066,8 +5066,10 @@ mod tests {
             ]
         }
 
-        /// Returns a catalog that no longer serves the crate the fixture's lock
-        /// names, as a catalog that removed it does.
+        /// Returns a catalog whose active native view no longer holds the crate the
+        /// fixture's lock names, as a catalog that removed that identity does: the
+        /// removed identity keeps its archive, but the native view holds active
+        /// identities only.
         fn catalog_without_the_dependency(&self) -> NativeCatalog<'_> {
             NativeCatalog {
                 root: &self.root,

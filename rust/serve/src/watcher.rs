@@ -1471,6 +1471,7 @@ mod tests {
     use pkgre_rust::accepted_ref::derive_repository_identity;
     use pkgre_rust::artifact::sha256_bytes;
     use pkgre_rust::http_response::{PreparedRoute, evaluate_request};
+    use pkgre_rust::index::index_path;
 
     use super::*;
 
@@ -1543,6 +1544,19 @@ mod tests {
 
     impl Origin {
         fn new(label: &str) -> Self {
+            Self::commit(Self::extracted(label))
+        }
+
+        /// An origin whose catalog is reduced to the frozen fixture's three retained Git tags,
+        /// so body delivery needs no archive store.
+        fn retained(label: &str) -> Self {
+            let origin = Self::extracted(label);
+            reduce_to_retained_catalog(&origin.path());
+            Self::commit(origin)
+        }
+
+        /// Extracts the frozen fixture into a fresh, uncommitted origin repository.
+        fn extracted(label: &str) -> Self {
             assert_eq!(sha256_bytes(FIXTURE), FIXTURE_SHA256);
             let directory = TempDir::new(label);
             let origin = directory.path().join("origin");
@@ -1558,19 +1572,25 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
-            git(&origin, &["add", "."]);
+            Self {
+                root: String::new(),
+                directory,
+            }
+        }
+
+        /// Commits the extracted tree as the origin's first commit and records its id.
+        fn commit(mut self) -> Self {
+            git(&self.path(), &["add", "."]);
             git(
-                &origin,
+                &self.path(),
                 &[
                     GIT_IDENTITY.as_slice(),
                     &["commit", "--quiet", "-m", "bootstrap catalog"],
                 ]
                 .concat(),
             );
-            Self {
-                root: rev_parse(&origin, "HEAD"),
-                directory,
-            }
+            self.root = rev_parse(&self.path(), "HEAD");
+            self
         }
 
         fn path(&self) -> PathBuf {
@@ -1680,6 +1700,38 @@ mod tests {
                         "-m",
                         "replace the catalog path with a link",
                     ],
+                ]
+                .concat(),
+            );
+            rev_parse(&self.path(), "HEAD")
+        }
+
+        /// Removes one retained Git publication the way `lock` does: the declaration drops the
+        /// tag, and the generated lock records the tombstone while the archive stays.
+        fn advance_removing_indexer_tag(&self) -> String {
+            let human = self.path().join("registry/main.toml");
+            let declared = std::fs::read_to_string(&human).unwrap();
+            let removed = "\"indexer/v0.3.0\"";
+            assert!(declared.contains(removed), "fixture declares {removed}");
+            let edited = declared.replace(&format!(", {removed}"), "");
+            assert_ne!(edited, declared, "fixture declares indexer/v0.3.0");
+            std::fs::write(&human, edited).unwrap();
+            let lock = self.path().join("registry/main.lock");
+            let text = std::fs::read_to_string(&lock).unwrap();
+            let active =
+                "[[packages]]\nname = \"pkgre-indexer\"\nversion = \"0.3.0\"\nstate = \"active\"";
+            assert!(text.contains(active), "fixture locks pkgre-indexer 0.3.0");
+            std::fs::write(
+                &lock,
+                text.replacen(active, &active.replace("active", "removed"), 1),
+            )
+            .unwrap();
+            git(&self.path(), &["add", "."]);
+            git(
+                &self.path(),
+                &[
+                    GIT_IDENTITY.as_slice(),
+                    &["commit", "--quiet", "-m", "remove pkgre-indexer 0.3.0"],
                 ]
                 .concat(),
             );
@@ -1844,6 +1896,149 @@ poll-interval-secs = 1
         let path = directory.path().join("serve.toml");
         std::fs::write(&path, text).unwrap();
         Config::from_file(&path).unwrap()
+    }
+
+    /// A body-delivery configuration that needs no archive store for a retained catalog.
+    fn body_watcher_config(
+        directory: &TempDir,
+        origin: &Origin,
+        bootstrap: &str,
+        store: &Path,
+    ) -> Config {
+        let text = format!(
+            r#"
+schema = 1
+
+[public]
+bind = "127.0.0.1:30100"
+
+[admin]
+bind = "127.0.0.1:30101"
+
+[registry]
+delivery = "body"
+archive-store = "{}"
+
+[limits]
+max-concurrency = 8
+
+[watcher]
+origin = "{}"
+full-ref = "refs/heads/main"
+catalog-path = "registry"
+bootstrap-commit = "{bootstrap}"
+state-path = "{}"
+poll-interval-secs = 1
+"#,
+            store.display(),
+            origin.path().display(),
+            directory.path().join("state").display(),
+        );
+        let path = directory.path().join("serve-body.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::from_file(&path).unwrap()
+    }
+
+    /// Reduces one extracted fixture tree to its three retained Git-tag identities.
+    ///
+    /// Body delivery converts every advertised redirect, so it needs an archive-store body for
+    /// every crates.io mirror and none for a retained Git tag. Emptying the declared mirror version
+    /// lists keeps every package home, so the locked dependency routes stay valid and the real
+    /// `lock` resolves nothing; the admission batch that binds only mirror identities, the mirror
+    /// packages of the generated lock and the source rows only they referenced all go.
+    fn reduce_to_retained_catalog(origin: &Path) {
+        let registry = origin.join("registry");
+        let declaration = registry.join("main.toml");
+        let text = std::fs::read_to_string(&declaration).unwrap();
+        let audience = "audience = \"public\"\n";
+        assert!(text.contains(audience), "fixture declares its audience");
+        std::fs::write(
+            &declaration,
+            text.replacen(
+                audience,
+                "audience = \"public\"\ndelivery = \"retained\"\n",
+                1,
+            ),
+        )
+        .unwrap();
+        empty_mirror_version_lists(&declaration);
+        for category in ["general", "matrix"] {
+            empty_mirror_version_lists(
+                &registry
+                    .join("categories/main")
+                    .join(format!("{category}.toml")),
+            );
+        }
+        prune_mirror_packages(&registry.join("main.lock"));
+        prune_row_objects(&registry);
+        std::fs::remove_dir_all(registry.join("admissions")).unwrap();
+        std::fs::remove_file(registry.join("downloads.json")).unwrap();
+        pkgre_rust::lock::reconcile(&registry).unwrap();
+    }
+
+    /// Empties the version list of every mirror name declared in one registry or category file.
+    fn empty_mirror_version_lists(path: &Path) {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut in_mirror = false;
+        let mut emptied = String::new();
+        for line in text.lines() {
+            if line.starts_with('[') {
+                in_mirror = line == "[mirror]" || line.ends_with(".mirror]");
+            } else if in_mirror {
+                if let Some((name, _)) = line.split_once(" = [") {
+                    emptied.push_str(name);
+                    emptied.push_str(" = []\n");
+                    continue;
+                }
+            }
+            emptied.push_str(line);
+            emptied.push('\n');
+        }
+        std::fs::write(path, emptied).unwrap();
+    }
+
+    /// Keeps the header, every reserved name and every retained Git-tag package of one lock.
+    fn prune_mirror_packages(lock: &Path) {
+        let text = std::fs::read_to_string(lock).unwrap();
+        let mut blocks = Vec::<String>::new();
+        for line in text.lines() {
+            if line.starts_with("[[") || blocks.is_empty() {
+                blocks.push(String::new());
+            }
+            let block = blocks.last_mut().unwrap();
+            block.push_str(line);
+            block.push('\n');
+        }
+        let kept = blocks
+            .into_iter()
+            .filter(|block| {
+                block.starts_with("schema = ")
+                    || block.starts_with("[[names]]")
+                    || (block.starts_with("[[packages]]") && block.contains("kind = \"git-tag\""))
+            })
+            .collect::<String>();
+        std::fs::write(lock, format!("{}\n", kept.trim_end())).unwrap();
+    }
+
+    /// Removes every source row object the reduced lock no longer references.
+    fn prune_row_objects(registry: &Path) {
+        let lock = std::fs::read_to_string(registry.join("main.lock")).unwrap();
+        let referenced = lock
+            .lines()
+            .filter_map(|line| line.strip_prefix("source-row-sha256 = \""))
+            .map(|value| value.strip_suffix('"').unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let rows = registry.join("objects/rows");
+        for entry in std::fs::read_dir(&rows).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if !referenced
+                .iter()
+                .any(|sha256| name == format!("{sha256}.json"))
+            {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
     }
 
     fn shared_for(config: &Config) -> Arc<web::Shared> {
@@ -2298,32 +2493,7 @@ poll-interval-secs = 1
 
         // The release manifest records the same state change and nothing else.
         let release = "/release.json";
-        let before_release = release_document(&before.routes);
-        let after_release = release_document(&after.routes);
-        let mut before_rest = before_release.clone();
-        let mut after_rest = after_release.clone();
-        let before_packages = before_rest["packages"].take();
-        let after_packages = after_rest["packages"].take();
-        assert_eq!(before_rest, after_rest, "release topology must not change");
-        let before_packages = before_packages.as_array().expect("release packages");
-        let after_packages = after_packages.as_array().expect("release packages");
-        assert_eq!(before_packages.len(), after_packages.len());
-        let mut removed_packages = 0;
-        for (before_package, after_package) in before_packages.iter().zip(after_packages) {
-            if before_package["name"] == "sse-stream" && before_package["version"] == "0.2.5" {
-                removed_packages += 1;
-                let mut expected = before_package.clone();
-                expected["yanked"] = true.into();
-                assert_eq!(after_package, &expected, "removed package must be yanked");
-            } else {
-                assert_eq!(
-                    before_package, after_package,
-                    "package {} {} must not change",
-                    before_package["name"], before_package["version"]
-                );
-            }
-        }
-        assert_eq!(removed_packages, 1);
+        assert_only_the_yank_changed(&before, &after, "sse-stream", "0.2.5");
 
         // The tombstone route stays, and every other route is unchanged.
         let tombstone = "/v1/main/sse-stream/0.2.5/c123f296ade4ec4b8b0f6162116e6629f5146922ca5ab40ca9d3c2e73ab4761e";
@@ -2353,6 +2523,149 @@ poll-interval-secs = 1
         let response = evaluate_request(b"/release.json", "GET", &[], routes);
         assert_eq!(response.status(), 200);
         serde_json::from_slice(response.body().expect("release body")).expect("release JSON")
+    }
+
+    /// Requires the release manifest to record exactly one yank, of `name` `version`, and nothing
+    /// else.
+    fn assert_only_the_yank_changed(
+        before: &Snapshot,
+        after: &Snapshot,
+        name: &str,
+        version: &str,
+    ) {
+        let mut before_release = release_document(&before.routes);
+        let mut after_release = release_document(&after.routes);
+        let before_packages = before_release["packages"].take();
+        let after_packages = after_release["packages"].take();
+        assert_eq!(
+            before_release, after_release,
+            "release topology must not change"
+        );
+        let before_packages = before_packages.as_array().expect("release packages");
+        let after_packages = after_packages.as_array().expect("release packages");
+        assert_eq!(before_packages.len(), after_packages.len());
+        let mut removed_packages = 0;
+        for (before_package, after_package) in before_packages.iter().zip(after_packages) {
+            if before_package["name"] == name && before_package["version"] == version {
+                removed_packages += 1;
+                let mut expected = before_package.clone();
+                expected["yanked"] = true.into();
+                assert_eq!(after_package, &expected, "removed package must be yanked");
+            } else {
+                assert_eq!(
+                    before_package, after_package,
+                    "package {} {} must not change",
+                    before_package["name"], before_package["version"]
+                );
+            }
+        }
+        assert_eq!(removed_packages, 1);
+    }
+
+    /// Returns one field's unquoted value from a locked package block.
+    fn locked_field(lock: &str, name: &str, version: &str, field: &str) -> String {
+        let header = format!("[[packages]]\nname = {name:?}\nversion = {version:?}\n");
+        let start = lock
+            .find(&header)
+            .unwrap_or_else(|| panic!("locked package {name} {version} not found"));
+        let block = &lock[start + header.len()..];
+        let end = block.find("\n[[packages]]").unwrap_or(block.len());
+        let block = &block[..end];
+        let prefix = format!("{field} = \"");
+        let at = block
+            .find(&prefix)
+            .unwrap_or_else(|| panic!("locked package {name} {version} has no {field}"));
+        let value = &block[at + prefix.len()..];
+        value[..value.find('"').expect("locked field terminates")].to_owned()
+    }
+
+    /// A merged removal keeps the removed identity's retained archive and keeps serving it: a
+    /// body-mode origin with an empty archive store accepts the commit, the removed route answers
+    /// with the archive's bytes, and every active route stays byte-identical.
+    #[tokio::test]
+    async fn a_removal_serves_the_removed_archive_in_body_mode() {
+        let directory = TempDir::new("pkgre-watch-retained-removal");
+        let origin = Origin::retained("pkgre-watch-retained-removal-origin");
+        let store = directory.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let config = body_watcher_config(&directory, &origin, &origin.root, &store);
+        let shared = shared_for(&config);
+        let watcher = watcher_for(&config, &shared);
+        watcher.startup().await.unwrap();
+        let before = shared.snapshot().await.unwrap();
+        assert_eq!(before.mode, DeliveryMode::Body);
+        assert_eq!(before.counts(), (4, 6, 0));
+
+        let commit = origin.advance_removing_indexer_tag();
+        let report = watcher.poll_once().await;
+        assert_eq!(report.decision, TransitionDecision::AcceptForward);
+        assert_eq!(report.reason, TransitionReason::ValidForwardCandidate);
+        assert_eq!(stored_commit(&directory), commit);
+        let after = shared.snapshot().await.unwrap();
+        assert_eq!(after.source_commit, commit);
+        assert_eq!(
+            after.counts(),
+            (4, 6, 0),
+            "the removed identity keeps its archive body route"
+        );
+        assert_eq!(
+            std::fs::read_dir(&store).unwrap().count(),
+            0,
+            "no archive body may come from the store"
+        );
+
+        // The removed route answers with the archive the origin still holds.
+        let lock = std::fs::read_to_string(origin.path().join("registry/main.lock")).unwrap();
+        let archive = locked_field(&lock, "pkgre-indexer", "0.3.0", "crate-sha256");
+        let bytes = std::fs::read(
+            origin
+                .path()
+                .join("registry/objects/crates")
+                .join(format!("{archive}.crate")),
+        )
+        .unwrap();
+        let route = format!("/v1/main/pkgre-indexer/0.3.0/{archive}");
+        let response = evaluate_request(route.as_bytes(), "GET", &[], &after.routes);
+        assert_eq!(response.status(), 200, "{route}");
+        assert_eq!(response.body(), Some(bytes.as_slice()), "{route}");
+        let object = format!("/crates/{archive}.crate");
+        let response = evaluate_request(object.as_bytes(), "GET", &[], &after.routes);
+        assert_eq!(response.status(), 200, "{object}");
+        assert_eq!(response.body(), Some(bytes.as_slice()), "{object}");
+
+        // The retained row renders as yanked and the release manifest records only the yank.
+        let index = format!("/{}", index_path("pkgre-indexer"));
+        let response = evaluate_request(index.as_bytes(), "GET", &[], &after.routes);
+        assert_eq!(response.status(), 200);
+        let body = std::str::from_utf8(response.body().expect("index body")).unwrap();
+        let yanked = |wanted: &str| {
+            let row = body
+                .lines()
+                .find(|line| line.contains(&format!("\"vers\":\"{wanted}\"")))
+                .unwrap_or_else(|| panic!("rendered index row {wanted} not found"));
+            row.contains("\"yanked\":true")
+        };
+        assert!(
+            yanked("0.3.0"),
+            "the removed version stays visible as yanked"
+        );
+        assert!(!yanked("0.1.1"), "the kept versions stay selectable");
+        assert!(!yanked("0.2.0"), "the kept versions stay selectable");
+        assert_only_the_yank_changed(&before, &after, "pkgre-indexer", "0.3.0");
+
+        // Every other route, the removed identity's included, is unchanged.
+        let release = "/release.json";
+        assert_eq!(before.routes.len(), after.routes.len());
+        for (path, route) in &before.routes {
+            if path == &index || path == release {
+                continue;
+            }
+            assert_eq!(
+                after.routes.get(path),
+                Some(route),
+                "route {path} must not change"
+            );
+        }
     }
 
     #[tokio::test]

@@ -37,20 +37,22 @@ pub struct ArchiveInventory {
     pub schema: u32,
     /// Registry-qualified name of the catalog this inventory describes.
     pub catalog: String,
-    /// Every retained route object, ordered by catalog route order.
+    /// One entry per retained object digest, named by its first route in catalog route order.
     pub objects: Vec<InventoryObject>,
 }
 
 impl ArchiveInventory {
     /// Derives the retained-object inventory from a strictly loaded catalog and its downloads.
     ///
-    /// Removed packages never require bodies: their routes are excluded from the inventory.
+    /// A removed identity keeps its retained route, so its body stays in the inventory. The store
+    /// is content-addressed, so the inventory holds one entry per object digest, named by the first
+    /// retained route in catalog route order that references it: two identities of one archive,
+    /// active or removed, share that entry.
     #[must_use]
     pub fn from_catalog(catalog: &Catalog, downloads: &DownloadCatalog) -> Self {
-        let active_identities: BTreeSet<(String, String, Version)> = catalog
+        let locked_identities: BTreeSet<(String, String, Version)> = catalog
             .approvals
             .iter()
-            .filter(|approval| !approval.is_removed())
             .map(|approval| {
                 (
                     approval.registry.clone(),
@@ -59,14 +61,16 @@ impl ArchiveInventory {
                 )
             })
             .collect();
+        let mut listed = BTreeSet::new();
         let mut objects = Vec::new();
         for route in &downloads.routes {
             if route.delivery.is_retained()
-                && active_identities.contains(&(
+                && locked_identities.contains(&(
                     route.registry.clone(),
                     route.name.clone(),
                     route.version.clone(),
                 ))
+                && listed.insert(route.sha256.clone())
             {
                 objects.push(InventoryObject {
                     identity: format!("{}/{}/{}", route.registry, route.name, route.version),
@@ -228,19 +232,22 @@ pub fn archive_import(store: &Path, catalog_root: &Path) -> Result<ImportSummary
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::PathBuf;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use semver::Version;
 
     use crate::schema::{
         Approval, Audience, PackageState, RegistriesFile, Registry, RegistryDelivery, Source,
     };
+    use crate::shared_digest;
     use crate::update::time::UtcTimestamp;
 
     use super::*;
 
     #[test]
-    fn inventory_excludes_removed_retained_routes() {
+    fn inventory_lists_removed_retained_routes() {
         let catalog = catalog(vec![
             approval(
                 "alpha",
@@ -273,12 +280,96 @@ mod tests {
                 .iter()
                 .map(|object| object.sha256.as_str())
                 .collect::<Vec<_>>(),
-            vec!["01".repeat(32), "03".repeat(32)]
+            vec!["01".repeat(32), "03".repeat(32), "02".repeat(32)]
         );
         assert_eq!(
             inventory.objects[0].identity,
             format!("main/alpha/{}", Version::parse("1.0.0").unwrap())
         );
+        assert_eq!(
+            inventory.objects[2].identity,
+            format!("main/gone/{}", Version::parse("1.0.0").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_shared_object_is_listed_once_and_imports_again() {
+        let temporary = TemporaryDirectory::new("pkgre-archive-shared-object");
+        let root = shared_digest::build(temporary.path(), Some("retained"));
+
+        // Two active retained routes of two registries share one object.
+        assert_shared_inventory(&root);
+        assert_round_trip(&temporary, &root, "active");
+
+        // One retained route is removed, the other stays active.
+        shared_digest::remove(&root, &[shared_digest::STAGING]);
+        assert_shared_inventory(&root);
+        assert_round_trip(&temporary, &root, "mixed");
+
+        // Both retained routes are removed.
+        shared_digest::remove(&root, &[shared_digest::MAIN]);
+        assert_shared_inventory(&root);
+        assert_round_trip(&temporary, &root, "removed");
+    }
+
+    /// Requires one inventory entry, for the object the fixture's routes share.
+    fn assert_shared_inventory(root: &Path) {
+        let catalog = shared_digest::catalog(root);
+        let downloads = shared_digest::downloads(root);
+        let inventory = ArchiveInventory::from_catalog(&catalog, &downloads);
+        assert_eq!(
+            inventory.objects.len(),
+            1,
+            "one object, one inventory entry"
+        );
+        assert_eq!(inventory.objects[0].sha256, shared_digest::digest());
+        assert_eq!(
+            inventory.objects[0].identity,
+            format!(
+                "{}/{}/{}",
+                shared_digest::MAIN,
+                shared_digest::PACKAGE,
+                shared_digest::VERSION
+            )
+        );
+    }
+
+    /// Requires the inventory to import into its own catalog, with and without the object.
+    fn assert_round_trip(temporary: &TemporaryDirectory, root: &Path, label: &str) {
+        let catalog = shared_digest::catalog(root);
+        let downloads = shared_digest::downloads(root);
+        let inventory = ArchiveInventory::from_catalog(&catalog, &downloads);
+        let digest = shared_digest::digest();
+        let store = temporary.path().join(format!("store-{label}"));
+        fs::create_dir(&store).unwrap();
+        fs::write(
+            store.join(ARCHIVE_INVENTORY_FILE),
+            inventory.canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::copy(
+            shared_digest::object(root),
+            store.join(format!("{digest}.crate")),
+        )
+        .unwrap();
+
+        // A complete catalog accepts the inventory and holds the one object already.
+        let summary = archive_import(&store, root).unwrap();
+        assert_eq!(
+            (summary.imported, summary.already_present),
+            (0, 1),
+            "{label}"
+        );
+
+        // A catalog that lost the object imports it again from the same store.
+        fs::remove_file(shared_digest::object(root)).unwrap();
+        let summary = archive_import(&store, root).unwrap();
+        assert_eq!(
+            (summary.imported, summary.already_present),
+            (1, 0),
+            "{label}"
+        );
+        assert!(shared_digest::object(root).is_file(), "{label}");
     }
 
     fn git_tag() -> Source {
@@ -340,6 +431,37 @@ mod tests {
             state,
             source,
             declared_in: PathBuf::new(),
+        }
+    }
+
+    /// A fresh temporary directory that removes itself.
+    struct TemporaryDirectory {
+        path: PathBuf,
+    }
+
+    impl TemporaryDirectory {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{sequence}", std::process::id()));
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove stale test directory: {error}"),
+            }
+            fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TemporaryDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.path).unwrap();
         }
     }
 }
