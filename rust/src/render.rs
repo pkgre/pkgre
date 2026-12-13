@@ -278,13 +278,11 @@ fn render_into(
     let mut copied_archives = BTreeSet::new();
     let retained_identities = DownloadCatalog::retained_route_identities(catalog);
     for approval in sorted_approvals(catalog) {
-        if !approval.is_removed()
-            && retained_identities.contains(&(
-                approval.registry.clone(),
-                approval.name.clone(),
-                approval.version.clone(),
-            ))
-            && copied_archives.insert(approval.archive_sha256.clone())
+        if retained_identities.contains(&(
+            approval.registry.clone(),
+            approval.name.clone(),
+            approval.version.clone(),
+        )) && copied_archives.insert(approval.archive_sha256.clone())
         {
             let artifact = artifacts
                 .get(&approval.registry, &approval.name, &approval.version)

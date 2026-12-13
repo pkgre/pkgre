@@ -81,8 +81,10 @@ impl Snapshot {
 ///
 /// Redirect mode serves the projection exactly, resolving every first-party redirect's `Location`
 /// against the serving origin's configured `first_party_origin`. Body mode additionally replaces
-/// every advertised upstream redirect with a locally served, hash-verified archive body and
-/// refuses to publish when any body is missing or mismatched in the archive store.
+/// every advertised upstream redirect with a locally served, hash-verified archive body: the
+/// projection's own retained body for a retained route, active or removed, and the archive store
+/// for a crates.io redirect, which this catalog does not retain. It refuses to publish when any
+/// body is missing or mismatched.
 ///
 /// # Errors
 ///
@@ -170,8 +172,8 @@ pub fn build_snapshot(
 
 /// Returns one hash-verified archive body for a body-mode `/v1/...` route.
 ///
-/// Crates.io redirects read the content-addressed archive store; first-party redirects
-/// reuse the snapshot's own retained bytes, which the projection already hash-verified.
+/// A retained route, active or removed, reuses the snapshot's own retained bytes, which the
+/// projection already hash-verified; crates.io redirects read the content-addressed archive store.
 ///
 /// # Errors
 ///

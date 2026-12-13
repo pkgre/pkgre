@@ -125,7 +125,8 @@ impl DownloadCatalog {
 
     /// Returns the exact retained-route identities derived from delivery declarations.
     ///
-    /// Includes removed packages; consumers must join with the active-approval set.
+    /// Includes removed packages, whose routes keep serving their retained archive; consumers must
+    /// join with the locked-approval set rather than the active one.
     #[must_use]
     pub(crate) fn retained_route_identities(
         catalog: &Catalog,

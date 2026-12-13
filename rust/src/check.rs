@@ -117,7 +117,7 @@ mod tests {
     use crate::artifact::sha256_bytes;
     use crate::download::router_download_template;
     use crate::lock::{self, ResolvedPackage, Resolver};
-    use crate::schema::LockedSource;
+    use crate::schema::{LockedSource, PackageState};
     use crate::update::UtcTimestamp;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -207,6 +207,60 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_keeps_its_archive_and_a_deleted_one_is_refused() {
+        let temporary = TemporaryDirectory::new("pkgre-check-removal");
+        let root = temporary.path().join("catalog");
+        write_catalog_with_leaf_core_tags(&root, "[\"leaf-core/v1.0.0\", \"leaf-core/v1.0.1\"]");
+        reconcile(&root);
+
+        // Remove one version the way the catalog's removal workflow does.
+        let declaration = root.join("main.toml");
+        let declared = fs::read_to_string(&declaration).unwrap();
+        let removed_tag = "\"leaf-core/v1.0.1\"";
+        assert!(
+            declared.contains(removed_tag),
+            "fixture must declare {removed_tag}"
+        );
+        let edited = declared.replace(&format!(", {removed_tag}"), "");
+        assert_ne!(edited, declared, "the removal must edit the declaration");
+        fs::write(&declaration, edited).unwrap();
+        reconcile(&root);
+
+        let lock = crate::schema::load_lock(&root.join("main.lock")).unwrap();
+        let removed = lock
+            .packages
+            .iter()
+            .find(|package| package.name == "leaf-core" && package.version == Version::new(1, 0, 1))
+            .expect("the removed identity stays locked")
+            .clone();
+        assert_eq!(removed.state, PackageState::Removed);
+        let archive = root
+            .join("objects/crates")
+            .join(format!("{}.crate", removed.crate_sha256));
+        assert!(
+            archive.is_file(),
+            "lock must keep the removed identity's retained archive"
+        );
+
+        let summary = check(&root).unwrap();
+        assert_eq!(summary.usage.approvals, 3);
+        assert_eq!(
+            summary.usage.archives, 3,
+            "a removed archive still counts against the projection limits"
+        );
+
+        fs::remove_file(&archive).unwrap();
+        let failure = check(&root).unwrap_err();
+        let rendered = format!("{failure:#}");
+        assert!(
+            rendered.contains("object set below")
+                && rendered.contains(&removed.crate_sha256)
+                && rendered.contains("missing="),
+            "the refusal must name the missing archive: {rendered}"
+        );
+    }
+
+    #[test]
     fn margins_report_every_limit_that_is_half_spent_and_no_other() {
         let limits = ProjectionLimits::PRODUCTION;
         let half = CheckSummary {
@@ -285,6 +339,11 @@ mod tests {
 
     /// Writes one schema-5 catalog whose two Git-tag packages form a permitted dependency edge.
     fn write_catalog(root: &Path) {
+        write_catalog_with_leaf_core_tags(root, "[\"leaf-core/v1.0.0\"]");
+    }
+
+    /// Writes the same catalog with an explicit list of `leaf-core` Git tags.
+    fn write_catalog_with_leaf_core_tags(root: &Path, leaf_core_tags: &str) {
         fs::create_dir_all(root).unwrap();
         let index = crate::policy::canonical_registry_index("main");
         let download = router_download_template("main");
@@ -297,8 +356,11 @@ mod tests {
             "may-depend-on = [\"main/general\"]\n\n",
             "[categories.general.publish.leaf-core]\n",
             "git = \"https://github.com/pkgre/leaf-core\"\n",
-            "tags = [\"leaf-core/v1.0.0\"]\n\n",
-            "[categories.matrix]\n",
+            "tags = ",
+        ));
+        registry.push_str(leaf_core_tags);
+        registry.push_str(concat!(
+            "\n\n[categories.matrix]\n",
             "may-depend-on = [\"main/matrix\", \"main/general\"]\n\n",
             "[categories.matrix.publish.matrix-middle]\n",
             "git = \"https://github.com/pkgre/matrix-middle\"\n",

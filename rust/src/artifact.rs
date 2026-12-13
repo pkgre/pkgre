@@ -23,7 +23,7 @@ pub struct Artifact {
     pub name: String,
     /// Exact version.
     pub version: Version,
-    /// Content-addressed `.crate`; removed packages intentionally lack this file.
+    /// Content-addressed `.crate`; a retained identity keeps this file after its removal.
     pub archive: PathBuf,
     /// Content-addressed un-routed source index row.
     pub index_record: PathBuf,
@@ -50,7 +50,7 @@ impl ArtifactMap {
     /// Loads an existing catalog while accepting the exact pre-migration all-active archive set.
     ///
     /// This update-only compatibility path still verifies every retained archive and rejects any
-    /// set other than strict active Git-tag archives or the exact legacy all-active set.
+    /// set other than the strict retained set or the exact legacy all-active set.
     pub(crate) fn load_for_update(catalog: &Catalog) -> Result<(Self, bool)> {
         let result = Self::from_catalog(catalog)?;
         let strict_archives = retained_archive_hashes(catalog);
@@ -112,10 +112,11 @@ impl ArtifactMap {
             .get(&(registry.to_owned(), name.to_owned(), version.clone()))
     }
 
-    /// Verifies object hashes, row identities, and the exact active Git archive/retained-row sets.
+    /// Verifies object hashes, row identities, and the exact retained archive/row sets.
     ///
-    /// Mirror archives are not retained. Removed Git archives must be absent unless the same content
-    /// hash is still used by another active Git package. Source rows are retained for every locked identity.
+    /// Mirror archives of a `redirect` registry are not retained. Every other archive is, including
+    /// that of a removed identity, whose download route keeps serving it. Source rows are retained
+    /// for every locked identity.
     ///
     /// # Errors
     ///
@@ -180,21 +181,20 @@ impl ArtifactMap {
 
 /// Returns the exact archive-hash set that must exist in `objects/crates`.
 ///
-/// Delivery-driven: an active approval's archive is retained iff its download
-/// route is retained, which follows each registry's delivery declaration.
-/// Removed packages are never expected in the object store.
+/// Delivery-driven: a locked identity's archive is retained iff its download
+/// route is retained, which follows each registry's delivery declaration. A
+/// removed identity keeps the same route, so its archive stays retained too.
 pub(crate) fn retained_archive_hashes(catalog: &Catalog) -> BTreeSet<String> {
     let retained_identities = DownloadCatalog::retained_route_identities(catalog);
     catalog
         .approvals
         .iter()
         .filter(|approval| {
-            !approval.is_removed()
-                && retained_identities.contains(&(
-                    approval.registry.clone(),
-                    approval.name.clone(),
-                    approval.version.clone(),
-                ))
+            retained_identities.contains(&(
+                approval.registry.clone(),
+                approval.name.clone(),
+                approval.version.clone(),
+            ))
         })
         .map(|approval| approval.archive_sha256.clone())
         .collect()
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_archive_hashes_follow_delivery() {
+    fn retained_archive_hashes_follow_delivery_and_keep_removed_identities() {
         let git_tag = || Source::GitTag {
             repository: "https://example.com/repo".to_owned(),
             tag: "v1.0.0".to_owned(),
@@ -405,7 +405,10 @@ mod tests {
             ),
         ];
         let undeclared = retained_archive_hashes(&catalog(None, approvals.clone()));
-        assert_eq!(undeclared, BTreeSet::from(["01".repeat(32)]));
+        assert_eq!(
+            undeclared,
+            BTreeSet::from(["01".repeat(32), "03".repeat(32)])
+        );
 
         approvals.push(approval(
             "beta",
@@ -418,7 +421,12 @@ mod tests {
             retained_archive_hashes(&catalog(Some(RegistryDelivery::Retained), approvals));
         assert_eq!(
             declared,
-            BTreeSet::from(["01".repeat(32), "02".repeat(32), "04".repeat(32)])
+            BTreeSet::from([
+                "01".repeat(32),
+                "02".repeat(32),
+                "03".repeat(32),
+                "04".repeat(32)
+            ])
         );
     }
 

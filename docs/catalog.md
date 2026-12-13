@@ -205,7 +205,7 @@ Never hand-edit locks. Load validates canonical form, registry/category/source a
 }
 ```
 
-A redirect route instead carries `{"delivery": {"delivery": "redirect", "url": "https://dl.rust.pkg.re/v1/<registry>/<crate>/<version>/<sha256>"}}`; Git-tag routes are always retained. Route sort order + identity are strict; registry aliases are catalog-defined; name remains case-sensitive; version is canonical SemVer; delivery is closed to `redirect|retained` with the exact canonical URL or `<registry>/objects/crates/<sha256>.crate` path. Duplicate identity, unknown fields/schema, noncanonical JSON, nonregular file, wrong/extra/missing routes, or >16 MiB fails load/check. `lock` regenerates missing/stale bytes transactionally. `render` copies the exact projection to the output root. Removed identities keep their route + rendered yanked row, but no archive body is rendered for them.
+A redirect route instead carries `{"delivery": {"delivery": "redirect", "url": "https://dl.rust.pkg.re/v1/<registry>/<crate>/<version>/<sha256>"}}`; Git-tag routes are always retained. Route sort order + identity are strict; registry aliases are catalog-defined; name remains case-sensitive; version is canonical SemVer; delivery is closed to `redirect|retained` with the exact canonical URL or `<registry>/objects/crates/<sha256>.crate` path. Duplicate identity, unknown fields/schema, noncanonical JSON, nonregular file, wrong/extra/missing routes, or >16 MiB fails load/check. `lock` regenerates missing/stale bytes transactionally. `render` copies the exact projection to the output root. Removed identities keep their route, their rendered yanked row and the retained archive body that route serves.
 
 ## Human admission manifest
 
@@ -273,7 +273,7 @@ For each candidate, the indexer fetches complete sparse history + exact `.crate`
 3. Resolve only permitted absent identities:all sources during initial no-lock bootstrap, or declared Git tags afterward. Direct new mirror fails.
 4. Route dependencies with registry-scoped homes; prefer same-registry home, otherwise require one external home; enforce category edge.
 5. Generate canonical locks; preserve old entries; mark no-longer-desired active entries `removed`.
-6. Build complete sibling staging; retain rows; retain archives used by active retained-delivery identities (all Git tags, plus crates.io identities of a `retained` registry); omit `redirect` mirror archives + unshared removed archives.
+6. Build complete sibling staging; retain rows; retain archives used by retained-delivery identities, active or removed (all Git tags, plus crates.io identities of a `retained` registry); omit `redirect` mirror archives.
 7. Regenerate `downloads.json`; strictly reload, object-verify, and test-render staging.
 8. Install by same-parent rename with rollback + sync; remove guard.
 
@@ -383,6 +383,6 @@ $ pkgre-rust archive-import /absolute/path/to/archive-store registry
 
 1. Delete exact version/tag from desired list; retain package key in original registry/category.
 2. Run `lock`; permanent package state changes only `active→removed`.
-3. Source-row evidence remains; `redirect` mirror archives were never retained; an unshared retained archive disappears.
+3. Source-row evidence remains; `redirect` mirror archives were never retained; a retained archive stays committed and its route keeps serving it.
 4. Rendered row remains with `yanked = true`.
 5. Re-adding identity fails permanently; publish/admit a new version instead.

@@ -44,13 +44,12 @@ pub struct ArchiveInventory {
 impl ArchiveInventory {
     /// Derives the retained-object inventory from a strictly loaded catalog and its downloads.
     ///
-    /// Removed packages never require bodies: their routes are excluded from the inventory.
+    /// A removed identity keeps its retained route, so its body stays in the inventory.
     #[must_use]
     pub fn from_catalog(catalog: &Catalog, downloads: &DownloadCatalog) -> Self {
-        let active_identities: BTreeSet<(String, String, Version)> = catalog
+        let locked_identities: BTreeSet<(String, String, Version)> = catalog
             .approvals
             .iter()
-            .filter(|approval| !approval.is_removed())
             .map(|approval| {
                 (
                     approval.registry.clone(),
@@ -62,7 +61,7 @@ impl ArchiveInventory {
         let mut objects = Vec::new();
         for route in &downloads.routes {
             if route.delivery.is_retained()
-                && active_identities.contains(&(
+                && locked_identities.contains(&(
                     route.registry.clone(),
                     route.name.clone(),
                     route.version.clone(),
@@ -240,7 +239,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventory_excludes_removed_retained_routes() {
+    fn inventory_lists_removed_retained_routes() {
         let catalog = catalog(vec![
             approval(
                 "alpha",
@@ -273,11 +272,15 @@ mod tests {
                 .iter()
                 .map(|object| object.sha256.as_str())
                 .collect::<Vec<_>>(),
-            vec!["01".repeat(32), "03".repeat(32)]
+            vec!["01".repeat(32), "03".repeat(32), "02".repeat(32)]
         );
         assert_eq!(
             inventory.objects[0].identity,
             format!("main/alpha/{}", Version::parse("1.0.0").unwrap())
+        );
+        assert_eq!(
+            inventory.objects[2].identity,
+            format!("main/gone/{}", Version::parse("1.0.0").unwrap())
         );
     }
 
