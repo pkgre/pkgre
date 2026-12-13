@@ -134,3 +134,37 @@ export function fixtureCatalog() {
     pkgreSha256: pkgreDigests.sha256,
   };
 }
+
+/** One npmjs helper version record with its own archive, for a catalog that holds two. */
+function helperRecord(version) {
+  const manifest = { license: "MIT", name: "@scope/helper", version };
+  const digests = archiveDigests(packageArchive(manifest));
+  return {
+    admittedAt: "2026-08-25T00:00:00.000Z",
+    manifest,
+    publishedAt: "2020-01-01T00:00:00.000Z",
+    source: {
+      ...digests,
+      fetchedAt: "2026-08-24T00:00:00.000Z",
+      kind: "npmjs",
+      metadataSha256: "b".repeat(64),
+      url: canonicalNpmArchiveUrl("@scope/helper", version),
+    },
+    version,
+  };
+}
+
+/**
+ * A clone of one catalog with one more helper version, which the latest tag
+ * selects, so that dropping an older helper version still yields a valid catalog.
+ * @param {object} catalog catalog to extend
+ * @param {string} [version] exact helper version to add
+ * @returns {object} the extended catalog
+ */
+export function withHelperVersion(catalog, version = "1.2.4") {
+  const next = structuredClone(catalog);
+  const entry = next.packages.find((packageEntry) => packageEntry.name === "@scope/helper");
+  entry.distTags = { latest: version };
+  entry.versions = [...entry.versions, helperRecord(version)];
+  return next;
+}

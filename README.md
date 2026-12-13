@@ -79,6 +79,7 @@ Pinned semantics:Cargo `1.95.0`;JS index authority=Node `24.15.0`+npm `12.0.2`;c
 
 ```console
 $ pkgre-js check catalog.json archives
+$ pkgre-js check-transition accepted.json catalog.json
 $ pkgre-js render-routes catalog.json archives site-current site-routes
 $ pkgre-js verify catalog.json site-routes
 $ pkgre-js verify-monotonic site-current site-routes
@@ -86,6 +87,8 @@ $ pkgre-js render-final catalog.json site-routes site-final
 $ pkgre-js verify catalog.json site-final
 $ pkgre-js verify-monotonic site-routes site-final
 ```
+
+`check-transition` applies the same version continuity rule to two catalog files:it accepts a candidate that keeps every admitted version entry exactly as the accepted catalog has it,and refuses a dropped or rewritten version,naming the package and the version. Its input reading is stricter than the serving origin's:the command takes canonical UTF-8 catalog files without duplicate keys,while the origin parses the committed file with `JSON.parse` and validates the parsed structure. The JavaScript catalog records no removed state,so a removal is not supported yet,and the serving origin refuses a catalog that drops an admitted version too.
 
 The exact 30d catalog+archive policy,atomic filesystem boundary,serving origin+watcher contract,client matrix,and activation history are documented in [`docs/js-registry.md`](docs/js-registry.md). `pkgre-js-serve` serves the accepted catalog of `github.com/pkgre/js` from an immutable in-memory snapshot in body delivery;the two-stage render stays offline verification for the dormant bootstrap rather than the serving path.
 

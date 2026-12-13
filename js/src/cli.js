@@ -12,9 +12,11 @@ import {
   verifyMonotonic,
   verifySite,
 } from "./render.js";
+import { verifyCatalogTransition } from "./transition.js";
 
 export const USAGE = [
   "usage: pkgre-js check CATALOG ARCHIVE_DIRECTORY",
+  "       pkgre-js check-transition ACCEPTED_CATALOG CANDIDATE_CATALOG",
   "       pkgre-js render-routes CATALOG ARCHIVE_DIRECTORY PREVIOUS_SITE OUTPUT",
   "       pkgre-js render-final CATALOG ROUTES_SITE OUTPUT",
   "       pkgre-js verify CATALOG SITE",
@@ -48,6 +50,14 @@ async function check([catalogPath, archivePath]) {
   verifyCatalogArchives(catalog, archives);
   const { packages, versions } = counts(catalog);
   return `ok command=check packages=${packages} versions=${versions} archives=${archives.size}`;
+}
+
+async function checkTransition([acceptedPath, candidatePath]) {
+  const accepted = await readCatalogFile(acceptedPath);
+  const candidate = await readCatalogFile(candidatePath);
+  verifyCatalogTransition(accepted, candidate);
+  const { packages, versions } = counts(candidate);
+  return `ok command=check-transition packages=${packages} versions=${versions}`;
 }
 
 async function renderRoutesCommand([catalogPath, archivePath, previousPath, outputPath]) {
@@ -84,6 +94,7 @@ async function verifyMonotonicCommand([previousPath, nextPath]) {
 
 const commands = new Map([
   ["check", { arity: 2, handler: check }],
+  ["check-transition", { arity: 2, handler: checkTransition }],
   ["render-routes", { arity: 4, handler: renderRoutesCommand }],
   ["render-final", { arity: 3, handler: renderFinalCommand }],
   ["verify", { arity: 2, handler: verify }],
