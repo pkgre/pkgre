@@ -28,14 +28,14 @@
 // the record path is absent; any present malformed or mismatched record forbids
 // bootstrap and fails the service. The remote tip is never startup authority.
 //
-// Semantic-gate deviation from the Rust watcher (recorded so the two can be
-// compared for equivalence): the JS runtime has no transition module, so
-// semantic validity is candidate snapshot construction success plus
-// re-validation of the materialized accepted catalog. Repository-identity
-// mismatch, full-ref mismatch, malformed commits, unknown ancestry, and
-// candidate object unavailability stay policy-covered by accepted-ref.js
-// fixture tests; the watcher derives candidate fields from operator
-// configuration and verified Git output only.
+// Semantic gate, compared with the Rust watcher's: the materialized accepted
+// catalog is re-validated, the candidate catalog is validated, the candidate
+// must keep every version entry the accepted catalog admits exactly as it is
+// (transition.js, in canonical form), and the candidate's snapshot must build.
+// Repository-identity mismatch, full-ref mismatch, malformed commits, unknown
+// ancestry, and candidate object unavailability stay policy-covered by
+// accepted-ref.js fixture tests; the watcher derives candidate fields from
+// operator configuration and verified Git output only.
 
 import { execFile } from "node:child_process";
 import { Buffer } from "node:buffer";
@@ -63,6 +63,7 @@ import {
   parseAcceptedRef,
 } from "../accepted-ref.js";
 import { validateCatalog } from "../catalog.js";
+import { verifyCatalogTransition } from "../transition.js";
 import {
   ACCEPTED_CATALOG_UNLOADABLE,
   CATALOG_PATH_INVALID,
@@ -71,6 +72,7 @@ import {
   failureForObjectState,
   failureForShowFailure,
   failureForSnapshotError,
+  failureForTransitionError,
   INTERNAL_ERROR,
   isRetryable,
   MATERIALIZATION_FAILED,
@@ -799,7 +801,8 @@ export class AcceptedRefWatcher {
   }
 
   /**
-   * Materializes both catalogs and builds the candidate's snapshot.
+   * Materializes both catalogs, refuses a candidate that drops or rewrites a
+   * version the accepted catalog admits, and builds the candidate's snapshot.
    * @param {string} acceptedCommit
    * @param {string} candidateCommit
    * @returns {Promise<{failure: object | null, snapshot: object | null, validity: string}>}
@@ -826,6 +829,28 @@ export class AcceptedRefWatcher {
     } catch (error) {
       this.warn("watcher rejected accepted catalog", error);
       return { failure: ACCEPTED_CATALOG_UNLOADABLE, snapshot: null, validity: "invalid" };
+    }
+    try {
+      validateCatalog(candidateCatalog);
+    } catch (error) {
+      const failure = failureForSnapshotError(error);
+      if (failure.class === "candidate") {
+        this.emit("info", "watcher rejected candidate catalog", { error: errorMessage(error) });
+      } else {
+        this.warn("watcher rejected candidate catalog", error);
+      }
+      return { failure, snapshot: null, validity: "invalid" };
+    }
+    try {
+      verifyCatalogTransition(acceptedCatalog, candidateCatalog);
+    } catch (error) {
+      const failure = failureForTransitionError(error);
+      if (failure.class === "candidate") {
+        this.emit("info", "watcher refused candidate catalog transition", { error: errorMessage(error) });
+      } else {
+        this.warn("watcher catalog transition comparison failed", error);
+      }
+      return { failure, snapshot: null, validity: "invalid" };
     }
     try {
       const snapshot = await buildServeSnapshot(candidateCatalog, this.archiveStore, this.delivery, candidateCommit);

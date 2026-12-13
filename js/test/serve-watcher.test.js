@@ -107,6 +107,35 @@ class Origin {
     return commitAll(this.origin, "unparseable catalog");
   }
 
+  /** A descendant whose catalog drops one admitted helper version. */
+  advanceCatalogDroppingVersion(version) {
+    const catalogPath = path.join(this.origin, "registry", "catalog.json");
+    const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+    const entry = catalog.packages.find((packageEntry) => packageEntry.name === "@scope/helper");
+    entry.versions = entry.versions.filter((record) => record.version !== version);
+    writeFileSync(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+    return commitAll(this.origin, `drop helper ${version}`);
+  }
+
+  /** A descendant whose catalog rewrites one admitted helper version's archive digest. */
+  advanceCatalogRewritingVersion(version) {
+    const catalogPath = path.join(this.origin, "registry", "catalog.json");
+    const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+    const entry = catalog.packages.find((packageEntry) => packageEntry.name === "@scope/helper");
+    entry.versions.find((record) => record.version === version).source.sha256 = "e".repeat(64);
+    writeFileSync(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+    return commitAll(this.origin, `rewrite helper ${version}`);
+  }
+
+  /** A descendant whose sole package holds no version: invalid, and it drops the admitted one. */
+  advanceCatalogEmptyingVersions() {
+    const catalogPath = path.join(this.origin, "registry", "catalog.json");
+    const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+    catalog.packages.find((packageEntry) => packageEntry.name === "@scope/helper").versions = [];
+    writeFileSync(catalogPath, `${JSON.stringify(catalog, null, 2)}\n`);
+    return commitAll(this.origin, "empty helper versions");
+  }
+
   /** A descendant that deletes the catalog file. */
   advanceDeletingCatalog() {
     git(this.origin, ["rm", "--quiet", "registry/catalog.json"]);
@@ -462,6 +491,212 @@ test("semantic failure retains then suppresses", async (t) => {
     { attempts: 1, class: "candidate", failure: "snapshot-invalid", retryInSeconds: null },
     "a skipped poll keeps the entry and counts no attempt",
   );
+  assert.equal(shared.snapshot, before);
+});
+
+test("a candidate that adds a version is accepted", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-add");
+  const origin = new Origin("pkgre-watch-transition-add-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const before = shared.snapshot;
+  const child = origin.advanceCatalogVersion(helperVersion("1.2.4"));
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, { decision: "accept-forward", reason: "valid-forward-candidate", refusal: null });
+  assert.equal(storedCommit(directory), child);
+  assert.notEqual(shared.snapshot, before);
+});
+
+test("a candidate that drops an admitted version is refused", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-drop");
+  const origin = new Origin("pkgre-watch-transition-drop-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const accepted = origin.advanceCatalogVersion(helperVersion("1.2.4"));
+  assert.equal((await watcher.pollOnce()).decision, "accept-forward");
+  assert.equal(storedCommit(directory), accepted);
+  const before = shared.snapshot;
+
+  origin.advanceCatalogDroppingVersion("1.2.3");
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, {
+    decision: "retain-accepted",
+    reason: "semantic-validation-failed",
+    refusal: { attempts: 1, class: "candidate", failure: "catalog-transition-refused", retryInSeconds: null },
+  });
+  assert.equal(storedCommit(directory), accepted, "the accepted ref is unchanged");
+  assert.equal(shared.snapshot, before, "the last accepted snapshot keeps serving");
+  assert.equal(statusReport(shared).watcher.lastRefusal.failure, "catalog-transition-refused");
+
+  const suppressed = await watcher.pollOnce();
+  assert.equal(suppressed.reason, "rejected-hash-suppressed");
+  assert.equal(shared.snapshot, before);
+});
+
+test("a candidate that rewrites an admitted version is refused", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-rewrite");
+  const origin = new Origin("pkgre-watch-transition-rewrite-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const before = shared.snapshot;
+
+  origin.advanceCatalogRewritingVersion("1.2.3");
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, {
+    decision: "retain-accepted",
+    reason: "semantic-validation-failed",
+    refusal: { attempts: 1, class: "candidate", failure: "catalog-transition-refused", retryInSeconds: null },
+  });
+  assert.equal(storedCommit(directory), origin.root, "the accepted ref is unchanged");
+  assert.equal(shared.snapshot, before, "the last accepted snapshot keeps serving");
+  assert.equal(statusReport(shared).watcher.lastRefusal.failure, "catalog-transition-refused");
+
+  const suppressed = await watcher.pollOnce();
+  assert.equal(suppressed.reason, "rejected-hash-suppressed");
+});
+
+test("an invalid candidate that also drops an admitted version is judged invalid first", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-precedence");
+  const origin = new Origin("pkgre-watch-transition-precedence-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const before = shared.snapshot;
+
+  // The candidate is invalid on its own and drops the admitted version, so the
+  // candidate's validation, not the comparison, is the verdict the origin reports.
+  origin.advanceCatalogEmptyingVersions();
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, {
+    decision: "retain-accepted",
+    reason: "semantic-validation-failed",
+    refusal: { attempts: 1, class: "candidate", failure: "snapshot-invalid", retryInSeconds: null },
+  });
+  assert.equal(storedCommit(directory), origin.root, "the accepted ref is unchanged");
+  assert.equal(shared.snapshot, before, "the last accepted snapshot keeps serving");
+  assert.equal(statusReport(shared).watcher.lastRefusal.failure, "snapshot-invalid");
+
+  const suppressed = await watcher.pollOnce();
+  assert.deepEqual(suppressed, {
+    decision: "retain-accepted",
+    reason: "rejected-hash-suppressed",
+    refusal: { attempts: 1, class: "candidate", failure: "snapshot-invalid", retryInSeconds: null },
+  });
+  assert.equal(shared.snapshot, before);
+});
+
+test("a candidate catalog validation fault is an internal error", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-validation-fault");
+  const origin = new Origin("pkgre-watch-transition-validation-fault-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const before = shared.snapshot;
+
+  // No catalog content can make reading its own keys throw, so this is a fault of
+  // the process, not a verdict on the candidate: unclassified, and never retried.
+  const uninspectable = new Proxy({}, {
+    ownKeys() {
+      throw new TypeError("injected validation fault");
+    },
+  });
+  const materialize = watcher.materializeCatalog.bind(watcher);
+  watcher.materializeCatalog = async (commit, side) => (side.accepted ? materialize(commit, side) : uninspectable);
+  origin.advanceEmpty("uninspectable candidate");
+
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, {
+    decision: "retain-accepted",
+    reason: "semantic-validation-failed",
+    refusal: { attempts: 1, class: "unclassified", failure: "internal-error", retryInSeconds: null },
+  });
+  assert.equal(storedCommit(directory), origin.root, "the accepted ref is unchanged");
+  assert.equal(shared.snapshot, before, "the last accepted snapshot keeps serving");
+  assert.equal(statusReport(shared).watcher.lastRefusal.class, "unclassified");
+
+  const suppressed = await watcher.pollOnce();
+  assert.equal(suppressed.reason, "rejected-hash-suppressed");
+  assert.deepEqual(suppressed.refusal, {
+    attempts: 1,
+    class: "unclassified",
+    failure: "internal-error",
+    retryInSeconds: null,
+  });
+  assert.equal(shared.snapshot, before);
+});
+
+test("a catalog comparison fault is an internal error", async (t) => {
+  const directory = tempDirectory("pkgre-watch-transition-comparison-fault");
+  const origin = new Origin("pkgre-watch-transition-comparison-fault-origin");
+  t.after(() => {
+    rmSync(directory, { force: true, recursive: true });
+    rmSync(origin.directory, { force: true, recursive: true });
+  });
+  const config = watcherConfig(directory, origin, origin.root);
+  const shared = sharedFor(config);
+  const watcher = watcherFor(config, shared);
+  await watcher.startup();
+  const before = shared.snapshot;
+
+  // The candidate validates, and the comparison's own serialization then throws:
+  // a fault after both catalogs validated is no verdict on the candidate either.
+  const candidate = structuredClone(originCatalog());
+  const manifest = candidate.packages[0].versions[0].manifest;
+  let licenseReads = 0;
+  Object.defineProperty(manifest, "license", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      licenseReads += 1;
+      if (licenseReads > 1) throw new TypeError("injected comparison fault");
+      return "MIT";
+    },
+  });
+  const materialize = watcher.materializeCatalog.bind(watcher);
+  watcher.materializeCatalog = async (commit, side) => (side.accepted ? materialize(commit, side) : candidate);
+  origin.advanceEmpty("uncomparable candidate");
+
+  const report = await watcher.pollOnce();
+  assert.deepEqual(report, {
+    decision: "retain-accepted",
+    reason: "semantic-validation-failed",
+    refusal: { attempts: 1, class: "unclassified", failure: "internal-error", retryInSeconds: null },
+  });
+  assert.equal(storedCommit(directory), origin.root, "the accepted ref is unchanged");
+  assert.equal(shared.snapshot, before, "the last accepted snapshot keeps serving");
+  assert.equal(statusReport(shared).watcher.lastRefusal.class, "unclassified");
+
+  const suppressed = await watcher.pollOnce();
+  assert.equal(suppressed.reason, "rejected-hash-suppressed");
+  assert.equal(suppressed.refusal.failure, "internal-error");
   assert.equal(shared.snapshot, before);
 });
 

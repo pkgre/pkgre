@@ -7,10 +7,12 @@ import {
   failureForObjectState,
   failureForShowFailure,
   failureForSnapshotError,
+  failureForTransitionError,
   isRetryable,
   retryDelaySeconds,
 } from "../src/serve/refusal.js";
 import { ArchiveStoreError } from "../src/serve/snapshot.js";
+import { CatalogTransitionError } from "../src/transition.js";
 import { catalogEntryKind, normalizedCatalogPath } from "../src/serve/watcher.js";
 
 /** The shapes `execFile` fails with, as recorded from Node. */
@@ -95,6 +97,25 @@ test("each snapshot error shape has its class", () => {
     failureForSnapshotError("not an error"),
     { class: "unclassified", code: "internal-error" },
   );
+});
+
+test("only the comparison's own refusal is a candidate verdict", () => {
+  assert.deepEqual(
+    failureForTransitionError(new CatalogTransitionError("catalog transition refused: @scope/helper@1.2.3 is absent from the candidate catalog")),
+    { class: "candidate", code: "catalog-transition-refused" },
+  );
+  for (const error of [
+    new Error("catalog transition refused: @scope/helper@1.2.3 is absent from the candidate catalog"),
+    new TypeError("cannot read properties of undefined"),
+    new RangeError("out of range"),
+    "not an error",
+  ]) {
+    assert.deepEqual(
+      failureForTransitionError(error),
+      { class: "unclassified", code: "internal-error" },
+      "a fault of the comparison is no verdict on the candidate",
+    );
+  }
 });
 
 test("the retry schedule doubles from one minute to fifteen", () => {
