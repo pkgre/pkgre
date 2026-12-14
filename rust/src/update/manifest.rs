@@ -36,7 +36,11 @@ pub struct AdmissionRequest {
     pub category: CategoryId,
     /// Cargo package name.
     pub name: String,
-    /// Exact crates.io version; mutually exclusive with `tag`.
+    /// Exact crates.io version, build metadata included; mutually exclusive with `tag`.
+    ///
+    /// Cargo and crates.io ignore build metadata for identity, so two requests whose versions differ
+    /// only there are one Cargo identity and the manifest refuses the second. A request still carries
+    /// the exact version string crates.io lists, because that is the version it admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<Version>,
     /// Exact first-party Git tag; mutually exclusive with `version`.
@@ -216,10 +220,6 @@ fn validate_admission_manifest(manifest: &AdmissionManifest) -> Result<()> {
             .context("invalid admission package name")?;
         match (&request.version, &request.tag) {
             (Some(version), None) => {
-                ensure!(
-                    version.build.is_empty(),
-                    "admission version {version} contains unsupported build metadata"
-                );
                 ensure!(
                     identities.insert((
                         request.category.registry().to_owned(),

@@ -366,6 +366,18 @@ pub(crate) fn recompute_admission_plan_with<R: PlannerResolver>(
             candidate.name,
             candidate.candidate.version
         );
+        // A request admits the version crates.io lists, and build metadata belongs to that exact
+        // string even though it does not distinguish the Cargo identity the request is keyed by.
+        let requested = request
+            .version
+            .as_ref()
+            .context("admission request has no exact version")?;
+        ensure!(
+            requested == &candidate.candidate.version,
+            "admission request version {requested} for {} differs from the crates.io version {}",
+            candidate.name,
+            candidate.candidate.version
+        );
     }
     Ok(plan)
 }
