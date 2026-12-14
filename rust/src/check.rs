@@ -1,6 +1,7 @@
 //! Offline whole-catalog validation for the `check` command.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -71,20 +72,22 @@ impl CheckSummary {
     }
 }
 
-/// Validates one catalog as `lock` and the serving origin would, without network access.
+/// Validates one catalog as `lock` would, and as the serving origin does for the rules they share,
+/// without network access.
 ///
 /// Runs the strict catalog load, policy validation, and object-store verification, then the
 /// routed-row hash and dependency-edge checks that `lock` performs, then the rule that no removal
-/// stranded an active dependent, and finally builds the serving projection under the production
-/// projection limits. The archive store that the serving body mode needs is neither required nor
-/// read: every retained archive body comes from the catalog's own object store.
+/// stranded an active dependent — which `lock` applies to the catalog it is about to write, and the
+/// serving origin does not apply at all — and finally builds the serving projection under the
+/// production projection limits. The archive store that the serving body mode needs is neither
+/// required nor read: every retained archive body comes from the catalog's own object store.
 ///
 /// # Errors
 ///
 /// Returns an error for any invalid, stale, or unservable catalog: a malformed declaration or
 /// generated lock, a missing or mismatched object, a routed-row hash that differs from the lock, a
-/// dependency edge its source category does not permit, an active identity left without a version
-/// its dependencies can use, or a catalog that exceeds a production projection limit.
+/// dependency edge its source category does not permit, an active identity whose dependency only a
+/// removed version can satisfy, or a catalog that exceeds a production projection limit.
 pub fn check(root: &Path) -> Result<CheckSummary> {
     check_with_limits(root, ProjectionLimits::PRODUCTION)
 }
@@ -112,19 +115,26 @@ fn check_with_limits(root: &Path, limits: ProjectionLimits) -> Result<CheckSumma
 /// An active identity is stranded when one of its dependencies, of kind `normal` or `build` (an
 /// optional or target-specific edge included, a dev-dependency excluded), routed to a package in
 /// that package's home registry, has a version requirement that no active version of the package
-/// matches while at least one removed version of it does. Only a removal can take away every
-/// version that satisfied a requirement, so a requirement no locked version ever matched — an
-/// optional dependency whose name is only reserved, or a platform crate the catalog does not hold
-/// — is not this rule's concern.
+/// matches while at least one removed version of it does. The dependency's home registry is
+/// resolved as routing resolves it, but a version only counts for the package name the edge
+/// writes: Cargo treats `foo_bar` and `foo-bar` as distinct packages. Only a removal can take away
+/// every version that satisfied a requirement, so a requirement that no held version of its
+/// package ever matched — a name the catalog holds no version of, or one no held version ever
+/// satisfied — is not this rule's concern.
 ///
 /// The whole catalog is reported at once, so the reviewer of a removal sees every dependent it
-/// would break instead of resolving one refusal at a time.
+/// would break instead of resolving one refusal at a time. Each entry names the dependent's
+/// registry, because two registries can hold the same dependent name and version.
 ///
 /// # Errors
 ///
 /// Returns an error naming every stranded identity, the package and requirement it cannot satisfy,
 /// the removed versions that match, and the active versions there are.
 pub fn validate_no_stranded_dependents(catalog: &Catalog, artifacts: &ArtifactMap) -> Result<()> {
+    // A catalog without a tombstone holds nothing a removal could have taken away.
+    if !catalog.approvals.iter().any(Approval::is_removed) {
+        return Ok(());
+    }
     let (active, removed) = catalog_versions(catalog);
     let mut stranded = stranded_dependents(catalog, artifacts, &active, &removed)?;
     if stranded.is_empty() {
@@ -133,65 +143,88 @@ pub fn validate_no_stranded_dependents(catalog: &Catalog, artifacts: &ArtifactMa
     stranded.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
     // A row can name one package twice, under two aliases; the dependent is stranded once.
     stranded.dedup_by(|left, right| left.sort_key() == right.sort_key());
-    bail!(
-        "removal strands active dependents: {}",
-        stranded
-            .iter()
-            .map(StrandedDependent::describe)
-            .collect::<Vec<_>>()
-            .join("; ")
-    )
+    bail!("{}", refusal(&stranded))
 }
 
-/// Every locked version of every package name the catalog holds, by registry and normalized name.
+/// Every locked version of every package name the catalog holds, by registry and exact name.
+///
+/// The versions of one package are ascending.
 type PackageVersions = BTreeMap<(String, String), Vec<Version>>;
 
 /// One active identity whose dependency a removal left without a version to use.
 #[derive(Debug)]
-struct StrandedDependent {
-    /// Registry home of the stranded identity.
-    registry: String,
+struct StrandedDependent<'a> {
+    /// Registry of the stranded identity.
+    registry: &'a str,
     /// Cargo name of the stranded identity.
-    name: String,
+    name: &'a str,
     /// Exact version of the stranded identity.
-    version: Version,
-    /// Package the unsatisfied dependency routes to, qualified by its registry when it differs.
+    version: &'a Version,
+    /// Registry the unsatisfied dependency routes to.
+    home: &'a str,
+    /// Package the dependency names, qualified by `home` when that is another registry.
     package: String,
-    /// Version requirement that no active version of the package matches.
+    /// The version requirement no active version of the package matches, as the row writes it.
     requirement: String,
-    /// Removed versions of the package that match the requirement, ascending.
-    removed: Vec<Version>,
-    /// Active versions of the package, ascending.
-    active: Vec<Version>,
+    /// The requirement, parsed.
+    parsed: VersionReq,
+    /// Every removed version of the package, ascending.
+    removed: &'a [Version],
+    /// Every active version of the package, ascending.
+    active: &'a [Version],
 }
 
-impl StrandedDependent {
+impl StrandedDependent<'_> {
     /// Returns the fields that order a report, so one removal's whole cost reads in a stable order.
     fn sort_key(&self) -> (&str, &str, &Version, &str, &str) {
         (
-            &self.registry,
-            &self.name,
-            &self.version,
+            self.registry,
+            self.name,
+            self.version,
             &self.package,
             &self.requirement,
         )
     }
 
-    /// Returns the one-line report of the identity, its dependency, and the versions involved.
-    fn describe(&self) -> String {
+    /// Returns the requirement and version lists this dependent cannot satisfy.
+    fn tail(&self) -> String {
         format!(
-            "{} {} requires {} {}, which only removed versions satisfy (removed: {}; active: {})",
-            self.name,
-            self.version,
+            "{} {}, which only removed versions satisfy (removed: {}; active: {})",
             self.package,
             self.requirement,
-            version_list(&self.removed),
-            version_list(&self.active)
+            version_list(&matching(self.removed, &self.parsed)),
+            version_list(self.active)
         )
     }
 }
 
-/// Returns the catalog's active and removed versions, by registry and normalized package name.
+/// Returns the one refusal that names every stranded identity.
+fn refusal(stranded: &[StrandedDependent<'_>]) -> String {
+    // Dependents of one package repeat its version lists, so render each list once and reuse it.
+    let mut tails = BTreeMap::<(&str, &str, &str), String>::new();
+    let mut message = String::from("removal strands active dependents: ");
+    for (index, dependent) in stranded.iter().enumerate() {
+        if index > 0 {
+            message.push_str("; ");
+        }
+        let tail = tails
+            .entry((
+                dependent.home,
+                dependent.package.as_str(),
+                dependent.requirement.as_str(),
+            ))
+            .or_insert_with(|| dependent.tail());
+        write!(
+            message,
+            "{}/{} {} requires {tail}",
+            dependent.registry, dependent.name, dependent.version
+        )
+        .expect("writing to a String cannot fail");
+    }
+    message
+}
+
+/// Returns the catalog's active and removed versions, by registry and exact package name.
 fn catalog_versions(catalog: &Catalog) -> (PackageVersions, PackageVersions) {
     let mut active = PackageVersions::new();
     let mut removed = PackageVersions::new();
@@ -202,20 +235,28 @@ fn catalog_versions(catalog: &Catalog) -> (PackageVersions, PackageVersions) {
             &mut active
         };
         versions
-            .entry((approval.registry.clone(), normalized_name(&approval.name)))
+            .entry((approval.registry.clone(), approval.name.clone()))
             .or_default()
             .push(approval.version.clone());
+    }
+    for versions in active.values_mut().chain(removed.values_mut()) {
+        versions.sort();
     }
     (active, removed)
 }
 
 /// Returns one entry for every dependency of an active identity that only a removed version meets.
-fn stranded_dependents(
-    catalog: &Catalog,
+fn stranded_dependents<'a>(
+    catalog: &'a Catalog,
     artifacts: &ArtifactMap,
-    active: &PackageVersions,
-    removed: &PackageVersions,
-) -> Result<Vec<StrandedDependent>> {
+    active: &'a PackageVersions,
+    removed: &'a PackageVersions,
+) -> Result<Vec<StrandedDependent<'a>>> {
+    // Only an edge whose exact package name holds a removed version somewhere can be stranded.
+    let tombstoned = removed
+        .keys()
+        .map(|(_, name)| name.as_str())
+        .collect::<BTreeSet<_>>();
     let mut stranded = Vec::new();
     for approval in catalog
         .approvals
@@ -223,7 +264,7 @@ fn stranded_dependents(
         .filter(|approval| !approval.is_removed())
     {
         for dependency in index_dependencies(approval, artifacts)? {
-            if dependency.kind == "dev" {
+            if dependency.kind == "dev" || !tombstoned.contains(dependency.package.as_str()) {
                 continue;
             }
             let home = catalog
@@ -235,28 +276,35 @@ fn stranded_dependents(
                     dependency.requirement, approval.name, approval.version
                 )
             })?;
-            let key = (home.registry.clone(), normalized_name(&dependency.package));
-            let active_versions = versions_of(active, &key);
+            let key = (home.registry.clone(), dependency.package.clone());
+            let Some(removed_versions) = removed.get(&key) else {
+                continue;
+            };
+            if !removed_versions
+                .iter()
+                .any(|version| requirement.matches(version))
+            {
+                continue;
+            }
+            let active_versions: &[Version] = active.get(&key).map_or(&[], Vec::as_slice);
             if active_versions
                 .iter()
                 .any(|version| requirement.matches(version))
             {
                 continue;
             }
-            let removed_versions = matching(&versions_of(removed, &key), &requirement);
-            if removed_versions.is_empty() {
-                continue;
-            }
             stranded.push(StrandedDependent {
-                registry: approval.registry.clone(),
-                name: approval.name.clone(),
-                version: approval.version.clone(),
+                registry: &approval.registry,
+                name: &approval.name,
+                version: &approval.version,
+                home: &home.registry,
                 package: if home.registry == approval.registry {
                     dependency.package.clone()
                 } else {
                     format!("{}/{}", home.registry, dependency.package)
                 },
                 requirement: dependency.requirement.clone(),
+                parsed: requirement,
                 removed: removed_versions,
                 active: active_versions,
             });
@@ -282,13 +330,6 @@ fn index_dependencies(approval: &Approval, artifacts: &ArtifactMap) -> Result<Ve
     record.dependency_edges()
 }
 
-/// Returns one package's versions in ascending order, or none when the catalog holds none.
-fn versions_of(versions: &PackageVersions, key: &(String, String)) -> Vec<Version> {
-    let mut versions = versions.get(key).cloned().unwrap_or_default();
-    versions.sort();
-    versions
-}
-
 /// Returns the versions a requirement matches, in ascending order.
 fn matching(versions: &[Version], requirement: &VersionReq) -> Vec<Version> {
     let mut matching = versions
@@ -310,11 +351,6 @@ fn version_list(versions: &[Version]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Returns a package name in the form dependency routing compares it, as Cargo normalizes it.
-fn normalized_name(name: &str) -> String {
-    name.to_ascii_lowercase().replace('-', "_")
 }
 
 #[cfg(test)]
@@ -522,9 +558,9 @@ mod tests {
 
     #[test]
     fn a_removal_that_strands_an_active_dependent_is_refused_exactly_as_lock_refuses_it() {
-        const STRANDED: &str = "removal strands active dependents: matrix-middle 1.0.0 requires \
-             leaf-core ^1.0.0, which only removed versions satisfy (removed: 1.0.0; active: \
-             2.0.0)";
+        const STRANDED: &str = "removal strands active dependents: main/matrix-middle 1.0.0 \
+             requires leaf-core ^1.0.0, which only removed versions satisfy (removed: 1.0.0; \
+             active: 2.0.0)";
         let temporary = TemporaryDirectory::new("pkgre-check-stranded-dependent");
         let root = temporary.path().join("catalog");
         write_stranding_catalog(&root);
@@ -540,7 +576,7 @@ mod tests {
         // `lock` frames a failure of its staged validation with that stage's own context.
         assert!(refusal.ends_with(STRANDED), "{refusal}");
 
-        write_removal_tombstone(&root, "leaf-core", "1.0.0");
+        write_removal_tombstone(&root, "main", "leaf-core", "1.0.0");
         let failure = check(&root).unwrap_err();
 
         assert_eq!(format!("{failure:#}"), STRANDED);
@@ -628,7 +664,7 @@ mod tests {
             &publish("general", "leaf-core", &["leaf-core/v2.0.0"]),
             &publish("matrix", "matrix-middle", &["matrix-middle/v1.0.0"]),
         );
-        write_removal_tombstone(&root, "leaf-core", "1.0.0");
+        write_removal_tombstone(&root, "main", "leaf-core", "1.0.0");
         let failure = check(&root).unwrap_err();
 
         assert!(
@@ -657,7 +693,7 @@ mod tests {
             &publish("general", "leaf-core", &["leaf-core/v2.0.0"]),
             &publish("matrix", "matrix-middle", &["matrix-middle/v1.0.0"]),
         );
-        write_removal_tombstone(&root, "leaf-core", "1.0.0");
+        write_removal_tombstone(&root, "main", "leaf-core", "1.0.0");
         let failure = check(&root).unwrap_err();
 
         assert!(
@@ -745,7 +781,7 @@ mod tests {
             &publish("general", "leaf-core", &["leaf-core/v2.0.0"]),
             &matrix,
         );
-        write_removal_tombstone(&root, "leaf-core", "1.0.0");
+        write_removal_tombstone(&root, "main", "leaf-core", "1.0.0");
         let failure = check(&root).unwrap_err();
         let refusal = format!("{failure:#}");
 
@@ -765,6 +801,227 @@ mod tests {
             2,
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn a_no_op_lock_refuses_an_already_stranded_catalog_exactly_as_check_refuses_it() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-noop");
+        let root = temporary.path().join("catalog");
+        write_stranding_catalog(&root);
+        reconcile(&root);
+        strand_leaf_core(&root);
+
+        let lock_failure = lock::reconcile(&root).unwrap_err();
+        let failure = check(&root).unwrap_err();
+
+        assert_eq!(format!("{lock_failure:#}"), format!("{failure:#}"));
+        assert!(
+            format!("{failure:#}").contains(
+                "removal strands active dependents: main/matrix-middle 1.0.0 requires leaf-core \
+                 ^1.0.0, which only removed versions satisfy (removed: 1.0.0; active: 2.0.0)"
+            ),
+            "{failure:#}"
+        );
+    }
+
+    #[test]
+    fn a_later_change_that_removes_a_stranded_dependent_is_accepted() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-repair");
+        let root = temporary.path().join("catalog");
+        write_stranding_catalog(&root);
+        reconcile(&root);
+        strand_leaf_core(&root);
+
+        write_declared_catalog(
+            &root,
+            &publish("general", "leaf-core", &["leaf-core/v2.0.0"]),
+            &publish("matrix", "matrix-middle", &[]),
+        );
+        let summary = reconcile(&root);
+
+        assert_eq!(summary.packages_removed, 1);
+        check(&root).unwrap();
+    }
+
+    #[test]
+    fn a_later_change_that_adds_a_version_which_matches_is_accepted() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-repair-version");
+        let root = temporary.path().join("catalog");
+        write_stranding_catalog(&root);
+        reconcile(&root);
+        strand_leaf_core(&root);
+
+        write_declared_catalog(
+            &root,
+            &publish(
+                "general",
+                "leaf-core",
+                &["leaf-core/v1.5.0", "leaf-core/v2.0.0"],
+            ),
+            &publish("matrix", "matrix-middle", &["matrix-middle/v1.0.0"]),
+        );
+        let summary = reconcile(&root);
+
+        assert_eq!(summary.packages_added, 1);
+        check(&root).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_edge_is_judged_by_the_package_it_names() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-renamed");
+        let root = temporary.path().join("catalog");
+        let edges = vec![(
+            "matrix-middle",
+            vec![FixtureDependency::normal("leaf-core", "^1.0.0").aliased("core-alias")],
+        )];
+        write_stranding_catalog(&root);
+        reconcile_with(&root, &edges);
+        strand_leaf_core(&root);
+        let failure = check(&root).unwrap_err();
+        let refusal = format!("{failure:#}");
+
+        assert!(
+            refusal.contains("main/matrix-middle 1.0.0 requires leaf-core ^1.0.0"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("core-alias"), "{refusal}");
+    }
+
+    #[test]
+    fn a_dependency_on_another_spelling_of_a_held_name_is_not_stranded() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-spelling");
+        let root = temporary.path().join("catalog");
+        let edges = vec![(
+            "consumer",
+            vec![FixtureDependency::normal("foo_bar", "^1.0.0")],
+        )];
+        write_declared_catalog(
+            &root,
+            &publish("general", "foo-bar", &["foo-bar/v1.0.0"]),
+            &publish("matrix", "consumer", &["consumer/v1.0.0"]),
+        );
+        reconcile_with(&root, &edges);
+
+        write_declared_catalog(
+            &root,
+            &publish("general", "foo-bar", &[]),
+            &publish("matrix", "consumer", &["consumer/v1.0.0"]),
+        );
+        let summary = reconcile_with(&root, &edges);
+
+        assert_eq!(summary.packages_removed, 1);
+        check(&root).unwrap();
+    }
+
+    #[test]
+    fn every_stranded_edge_is_reported_in_sorted_order() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-sorted");
+        let root = temporary.path().join("catalog");
+        let edges = vec![(
+            "consumer",
+            vec![
+                FixtureDependency::normal("zeta", "^1.0.0"),
+                FixtureDependency::normal("alpha", "^1.0.0"),
+            ],
+        )];
+        write_declared_catalog(
+            &root,
+            &format!(
+                "{}{}",
+                publish("general", "zeta", &["zeta/v1.0.0"]),
+                publish("general", "alpha", &["alpha/v1.0.0"]),
+            ),
+            &publish("matrix", "consumer", &["consumer/v1.0.0"]),
+        );
+        reconcile_with(&root, &edges);
+
+        write_declared_catalog(
+            &root,
+            &format!(
+                "{}{}",
+                publish("general", "zeta", &[]),
+                publish("general", "alpha", &[]),
+            ),
+            &publish("matrix", "consumer", &["consumer/v1.0.0"]),
+        );
+        write_removal_tombstone(&root, "main", "zeta", "1.0.0");
+        write_removal_tombstone(&root, "main", "alpha", "1.0.0");
+        let failure = check(&root).unwrap_err();
+        let refusal = format!("{failure:#}");
+
+        let alpha = refusal.find("requires alpha ^1.0.0").unwrap();
+        let zeta = refusal.find("requires zeta ^1.0.0").unwrap();
+        assert!(alpha < zeta, "{refusal}");
+    }
+
+    #[test]
+    fn each_stranded_dependent_names_its_registry() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-registries");
+        let root = temporary.path().join("catalog");
+        let edges = vec![
+            (
+                "consumer",
+                vec![FixtureDependency::normal("leaf-core", "^1.0.0")],
+            ),
+            (
+                "cross",
+                vec![FixtureDependency::normal("foo-bar", "^1.0.0")],
+            ),
+        ];
+        write_two_registry_catalog(&root, &["leaf-core/v1.0.0"], &["foo-bar/v1.0.0"]);
+        reconcile_with(&root, &edges);
+
+        write_two_registry_catalog(&root, &[], &["foo-bar/v1.0.0"]);
+        write_removal_tombstone(&root, "main", "leaf-core", "1.0.0");
+        write_removal_tombstone(&root, "secondary", "leaf-core", "1.0.0");
+        let failure = check(&root).unwrap_err();
+        let refusal = format!("{failure:#}");
+
+        let main = refusal
+            .find("main/consumer 1.0.0 requires leaf-core ^1.0.0")
+            .expect("the refusal names main's consumer");
+        let secondary = refusal
+            .find("secondary/consumer 1.0.0 requires leaf-core ^1.0.0")
+            .expect("the refusal names secondary's consumer");
+        assert!(main < secondary, "{refusal}");
+        assert_eq!(
+            refusal
+                .matches("consumer 1.0.0 requires leaf-core ^1.0.0")
+                .count(),
+            2,
+            "{refusal}"
+        );
+        assert!(!refusal.contains("cross 1.0.0 requires"), "{refusal}");
+    }
+
+    #[test]
+    fn a_dependency_from_another_registry_names_its_home() {
+        let temporary = TemporaryDirectory::new("pkgre-check-stranded-cross");
+        let root = temporary.path().join("catalog");
+        let edges = vec![
+            (
+                "consumer",
+                vec![FixtureDependency::normal("leaf-core", "^1.0.0")],
+            ),
+            (
+                "cross",
+                vec![FixtureDependency::normal("foo-bar", "^1.0.0")],
+            ),
+        ];
+        write_two_registry_catalog(&root, &["leaf-core/v1.0.0"], &["foo-bar/v1.0.0"]);
+        reconcile_with(&root, &edges);
+
+        write_two_registry_catalog(&root, &["leaf-core/v1.0.0"], &[]);
+        write_removal_tombstone(&root, "main", "foo-bar", "1.0.0");
+        let failure = check(&root).unwrap_err();
+        let refusal = format!("{failure:#}");
+
+        assert!(
+            refusal
+                .contains("secondary/cross 1.0.0 requires main/foo-bar ^1.0.0, which only removed"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("consumer 1.0.0 requires"), "{refusal}");
     }
 
     fn half_of(limits: ProjectionLimits) -> ProjectionUsage {
@@ -827,6 +1084,17 @@ mod tests {
         );
     }
 
+    /// Leaves the stranding catalog as a removal of `leaf-core` 1.0.0 strands it: the declaration
+    /// no longer lists that tag and the generated lock records its tombstone.
+    fn strand_leaf_core(root: &Path) {
+        write_declared_catalog(
+            root,
+            &publish("general", "leaf-core", &["leaf-core/v2.0.0"]),
+            &publish("matrix", "matrix-middle", &["matrix-middle/v1.0.0"]),
+        );
+        write_removal_tombstone(root, "main", "leaf-core", "1.0.0");
+    }
+
     /// Writes one schema-5 catalog whose two categories hold the given declarations.
     fn write_declared_catalog(root: &Path, general: &str, matrix: &str) {
         fs::create_dir_all(root).unwrap();
@@ -841,6 +1109,51 @@ mod tests {
              {matrix}\n"
         );
         fs::write(root.join("main.toml"), registry).unwrap();
+    }
+
+    /// Writes one registry file whose single general category holds the given declarations.
+    fn write_registry_catalog(root: &Path, registry: &str, may_depend_on: &[&str], general: &str) {
+        fs::create_dir_all(root).unwrap();
+        let index = crate::policy::canonical_registry_index(registry);
+        let download = router_download_template(registry);
+        let rules = may_depend_on
+            .iter()
+            .map(|rule| format!("{rule:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "schema = 5\n\n[registry]\nname = {registry:?}\nindex = {index:?}\n\
+             download = {download:?}\naudience = \"public\"\ncargo-version = \"1.95.0\"\n\n\
+             [categories.general]\nmay-depend-on = [{rules}]\n\n{general}"
+        );
+        fs::write(root.join(format!("{registry}.toml")), text).unwrap();
+    }
+
+    /// Writes two registries that each hold `consumer` and one version of `leaf-core`, and which
+    /// `main` also gives a `foo-bar` for the cross-registry tests.
+    fn write_two_registry_catalog(root: &Path, leaf_core: &[&str], foo_bar: &[&str]) {
+        write_registry_catalog(
+            root,
+            "main",
+            &["main/general"],
+            &format!(
+                "{}{}{}",
+                publish("general", "leaf-core", leaf_core),
+                publish("general", "foo-bar", foo_bar),
+                publish("general", "consumer", &["consumer/v1.0.0"]),
+            ),
+        );
+        write_registry_catalog(
+            root,
+            "secondary",
+            &["secondary/general", "main/general"],
+            &format!(
+                "{}{}{}",
+                publish("general", "leaf-core", leaf_core),
+                publish("general", "consumer", &["consumer/v1.0.0"]),
+                publish("general", "cross", &["cross/v1.0.0"]),
+            ),
+        );
     }
 
     /// Returns the declaration of one Git-tag package in one category.
@@ -883,10 +1196,10 @@ mod tests {
     }
 
     /// Writes the tombstone a removal produces, for the tests whose refusal keeps `lock` from
-    /// writing it: the declaration already dropped the tag, the generated lock records `removed`,
-    /// its retained archive stays, and the download catalog is regenerated.
-    fn write_removal_tombstone(root: &Path, package: &str, version: &str) {
-        let lock_path = root.join("main.lock");
+    /// writing it: the declaration already dropped the tag, the generated lock of one registry
+    /// records `removed`, its retained archive stays, and the download catalog is regenerated.
+    fn write_removal_tombstone(root: &Path, registry: &str, package: &str, version: &str) {
+        let lock_path = root.join(format!("{registry}.lock"));
         let mut lock = load_lock(&lock_path).unwrap();
         let version = Version::parse(version).unwrap();
         let Some(locked) = lock
@@ -894,7 +1207,7 @@ mod tests {
             .iter_mut()
             .find(|locked| locked.name == package && locked.version == version)
         else {
-            panic!("the fixture does not lock {package} {version}");
+            panic!("the fixture does not lock {registry}/{package} {version}");
         };
         assert_eq!(locked.state, PackageState::Active);
         assert!(matches!(&locked.source, LockedSource::GitTag { .. }));
@@ -921,6 +1234,8 @@ mod tests {
     /// One dependency edge that a fixture package's retained index row carries.
     #[derive(Clone, Copy)]
     struct FixtureDependency {
+        /// Dependency alias the manifest uses.
+        alias: &'static str,
         /// Package the edge depends on, as Cargo's rename handling resolves it.
         package: &'static str,
         /// Version requirement text.
@@ -934,15 +1249,22 @@ mod tests {
     }
 
     impl FixtureDependency {
-        /// Returns a required `normal` edge on one package.
+        /// Returns a required `normal` edge on one package, under its own name.
         fn normal(package: &'static str, requirement: &'static str) -> Self {
             Self {
+                alias: package,
                 package,
                 requirement,
                 kind: "normal",
                 optional: false,
                 target: None,
             }
+        }
+
+        /// Returns the same edge under another alias, as a renamed dependency writes it.
+        fn aliased(mut self, alias: &'static str) -> Self {
+            self.alias = alias;
+            self
         }
 
         /// Returns the same edge of another kind.
@@ -1036,7 +1358,7 @@ mod tests {
                     .iter()
                     .map(|dependency| {
                         json!({
-                            "name": dependency.package,
+                            "name": dependency.alias,
                             "req": dependency.requirement,
                             "features": [],
                             "optional": dependency.optional,
@@ -1044,7 +1366,7 @@ mod tests {
                             "target": dependency.target,
                             "kind": dependency.kind,
                             "registry": null,
-                            "package": null,
+                            "package": dependency.package,
                         })
                     })
                     .collect()

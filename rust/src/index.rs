@@ -39,7 +39,7 @@ pub struct IndexDependency {
 /// consumer that asks what a row depends on also needs the requirement and the kind. Every other
 /// dependency field belongs to the checks that own it, so this edge carries only these three.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct DependencyEdge {
+pub(crate) struct DependencyEdge {
     /// Actual package identity after Cargo rename handling.
     pub package: String,
     /// Semantic-version requirement text.
@@ -188,11 +188,15 @@ impl IndexRecord {
     /// which [`IndexRecord::validate_structure`] owns, so a row whose features repeat still yields
     /// its edges.
     ///
+    /// The record must have passed [`IndexRecord::validate_structure`], which owns the requirement
+    /// and kind checks this reader does not repeat: a kind that is neither null, `normal`, `dev`
+    /// nor `build` is read as written here and refused there.
+    ///
     /// # Errors
     ///
     /// Returns an error for a missing dependency array, an edge that is not an object, or a name,
     /// package, requirement or kind that is not a string.
-    pub fn dependency_edges(&self) -> Result<Vec<DependencyEdge>> {
+    pub(crate) fn dependency_edges(&self) -> Result<Vec<DependencyEdge>> {
         let dependencies = self
             .value
             .get("deps")

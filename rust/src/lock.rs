@@ -400,7 +400,11 @@ fn reconcile_with_mode<R: Resolver, N: Renamer>(
     let downloads = DownloadCatalog::from_catalog(&next_catalog).canonical_bytes()?;
     let downloads_changed = generated_download_catalog_differs(&root, &downloads)?;
     if !lock_changed && !uses_legacy_archives && !downloads_changed {
-        Catalog::load(&root).context("strictly reload unchanged catalog")?;
+        let catalog = Catalog::load(&root).context("strictly reload unchanged catalog")?;
+        // A no-op `lock` writes nothing, so the catalog it would leave is the one it read: judge
+        // that state too, as `check` does, rather than only the state a change would produce.
+        let artifacts = ArtifactMap::load(&catalog)?;
+        validate_no_stranded_dependents(&catalog, &artifacts)?;
         return Ok(summary);
     }
 
@@ -1155,7 +1159,6 @@ fn validate_existing_objects_and_rows(catalog: &Catalog, policy: &Policy) -> Res
     }
     let (artifacts, uses_legacy_archives) = ArtifactMap::load_for_update(catalog)?;
     validate_routed_rows(catalog, policy, &artifacts)?;
-    validate_no_stranded_dependents(catalog, &artifacts)?;
     Ok(uses_legacy_archives)
 }
 
