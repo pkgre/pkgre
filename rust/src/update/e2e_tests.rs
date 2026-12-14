@@ -855,6 +855,7 @@ struct FixturePackage {
     published_at: String,
     yanked: bool,
     dependencies: Vec<String>,
+    dependency_features: Vec<String>,
 }
 
 impl FixturePackage {
@@ -868,11 +869,21 @@ impl FixturePackage {
             published_at: "2020-01-01T00:00:00Z".to_owned(),
             yanked: false,
             dependencies: Vec::new(),
+            dependency_features: Vec::new(),
         }
     }
 
     fn with_dependency(mut self, package: &str) -> Self {
         self.dependencies.push(package.to_owned());
+        self
+    }
+
+    /// Lists these features on the first dependency, in this order and with any repeat.
+    fn with_dependency_features(mut self, features: &[&str]) -> Self {
+        self.dependency_features = features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect();
         self
     }
 
@@ -887,18 +898,31 @@ impl FixturePackage {
     }
 
     fn source_row(&self) -> Vec<u8> {
+        let dependencies = self
+            .dependencies
+            .iter()
+            .enumerate()
+            .map(|(index, package)| {
+                let features = if index == 0 {
+                    self.dependency_features.clone()
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "name": package,
+                    "req": "^1",
+                    "features": features,
+                    "optional": false,
+                    "default_features": true,
+                    "target": null,
+                    "kind": "normal",
+                })
+            })
+            .collect::<Vec<_>>();
         let mut source_row = serde_json::to_vec(&json!({
             "name": self.name,
             "vers": self.version.to_string(),
-            "deps": self.dependencies.iter().map(|package| json!({
-                "name": package,
-                "req": "^1",
-                "features": [],
-                "optional": false,
-                "default_features": true,
-                "target": null,
-                "kind": "normal",
-            })).collect::<Vec<_>>(),
+            "deps": dependencies,
             "cksum": sha256_bytes(&self.archive),
             "features": {},
             "yanked": self.yanked,
@@ -1733,4 +1757,89 @@ fn exact_planning_refuses_an_existing_template_path_before_any_fetch() {
         runtime.history_calls.get() > 0,
         "update-plan fetches its evidence before refusing the existing path"
     );
+}
+
+#[test]
+fn a_candidate_row_that_repeats_a_dependency_feature_plans_and_applies() {
+    let temporary = TemporaryDirectory::new("pkgre-admission-repeated-feature");
+    let catalog_root = temporary.path().join("catalog");
+    write_catalog(&catalog_root, &["demo", "tinyvec"]);
+    lock::reconcile(&catalog_root).unwrap();
+    let fixture = FixtureResolver::new(vec![
+        FixturePackage::new("demo", "1.0.0", "src/lib.rs", b"pub fn demo() {}\n")
+            .with_dependency("tinyvec")
+            .with_dependency_features(&["alloc"]),
+        FixturePackage::new("demo", "1.0.1", "src/lib.rs", b"pub fn demo() {}\n")
+            .with_dependency("tinyvec")
+            .with_dependency_features(&["alloc", "alloc"]),
+    ]);
+    let seed = temporary.path().join("2026-08-23-demo.toml");
+    plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &Version::parse("1.0.0").unwrap(),
+        &seed,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    apply_admission_manifest_with(
+        &catalog_root,
+        &seed,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+
+    let version = Version::parse("1.0.1").unwrap();
+    let manifest_path = temporary.path().join("2026-08-24-demo.toml");
+    let plan = plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &version,
+        &manifest_path,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    let candidate = &plan.candidates[0];
+    assert_eq!(candidate.candidate.version, version);
+    assert!(
+        candidate.dependencies.added.is_empty()
+            && candidate.dependencies.removed.is_empty()
+            && candidate.dependencies.new_packages.is_empty(),
+        "a feature listed twice is no dependency change: {:?}",
+        candidate.dependencies
+    );
+    let template = fs::read_to_string(&manifest_path).unwrap();
+    assert!(template.contains("version = \"1.0.1\""), "{template}");
+
+    let mut manifest = load_admission_manifest(&manifest_path).unwrap();
+    manifest.entries[0].evidence = vec![AdmissionEvidence::ManualFullArchive {
+        note: "Reviewed every regular archive member and relevant metadata.".to_owned(),
+    }];
+    fs::write(
+        &manifest_path,
+        serialize_admission_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let summary = apply_admission_manifest_with(
+        &catalog_root,
+        &manifest_path,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary.packages_added, 1);
+    assert_admitted_catalog(
+        &catalog_root,
+        &fixture,
+        &[("demo", "1.0.1", "main/general")],
+        "2026-08-24-demo",
+    );
+    crate::check::check(&catalog_root).unwrap();
+    assert_render_and_lock_convergence(&catalog_root, &temporary.path().join("site"));
 }
