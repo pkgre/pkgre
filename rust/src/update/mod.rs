@@ -7,6 +7,7 @@ mod archive;
 mod declaration;
 mod inspect;
 mod manifest;
+mod packaged_manifest;
 mod plan;
 mod policy;
 mod source;
@@ -31,6 +32,7 @@ pub use manifest::{
     ADMISSION_MANIFEST_SCHEMA, AdmissionEvidence, AdmissionManifest, AdmissionRequest,
     load_admission_manifest, serialize_admission_manifest,
 };
+pub(crate) use packaged_manifest::ManifestFinding;
 pub use plan::{
     ApiEvidence, ApiVersionEvidence, ArchiveDelta, ArchiveSummary, DecisionReason, DependencyDelta,
     PlannedIdentity, SourceEvidence, TrustedPublishingEvidence, UPDATE_PLAN_SCHEMA,

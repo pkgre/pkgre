@@ -125,10 +125,15 @@ fn materialize_recomputed_candidate<R: InspectionResolver + PlannerResolver>(
     let candidate_archive =
         InspectionResolver::archive(resolver, name, version, &candidate.candidate.crate_sha256)
             .with_context(|| format!("fetch inspection candidate {name} {version}"))?;
-    let mut inspection =
-        inspect_crate_archive_capturing(name, version, &candidate_archive, &["Cargo.toml.orig"])
-            .with_context(|| format!("inertly inspect candidate {name} {version}"))?;
+    let mut inspection = inspect_crate_archive_capturing(
+        name,
+        version,
+        &candidate_archive,
+        &["Cargo.toml.orig", "Cargo.toml"],
+    )
+    .with_context(|| format!("inertly inspect candidate {name} {version}"))?;
     let original_manifest = inspection.captured.remove("Cargo.toml.orig");
+    let packaged_manifest = inspection.captured.remove("Cargo.toml");
     let candidate_analysis = inspection.analysis;
     let line_endings = inspection.line_endings;
     ensure!(
@@ -169,6 +174,7 @@ fn materialize_recomputed_candidate<R: InspectionResolver + PlannerResolver>(
         &candidate_analysis,
         &line_endings,
         original_manifest.as_deref(),
+        packaged_manifest.as_deref(),
         resolver,
     )?;
     let report = InspectionReport {
@@ -199,6 +205,7 @@ fn recomputed_comparison<R: PlannerResolver>(
     analysis: &ArchiveAnalysis,
     line_endings: &ArchiveLineEndings,
     original_manifest: Option<&[u8]>,
+    packaged_manifest: Option<&[u8]>,
     resolver: &R,
 ) -> Result<Option<ComparisonReport>> {
     if matches!(candidate.source, SourceEvidence::Unavailable { .. }) {
@@ -209,6 +216,7 @@ fn recomputed_comparison<R: PlannerResolver>(
             analysis,
             line_endings,
             original_manifest,
+            packaged_manifest,
             candidate.api.as_ref().map(|api| &api.candidate),
         )
         .context("recompute source correspondence for inspection")?;
@@ -330,6 +338,7 @@ mod tests {
             _: &ArchiveAnalysis,
             _: &ArchiveLineEndings,
             _: Option<&[u8]>,
+            _: Option<&[u8]>,
             _: Option<&ApiVersionEvidence>,
         ) -> Result<SourceCorrespondence> {
             bail!("fixture has no public source")
@@ -361,6 +370,7 @@ mod tests {
             &self,
             _: &ArchiveAnalysis,
             _: &ArchiveLineEndings,
+            _: Option<&[u8]>,
             _: Option<&[u8]>,
             _: Option<&ApiVersionEvidence>,
         ) -> Result<SourceCorrespondence> {
@@ -481,6 +491,7 @@ mod tests {
             _: &ArchiveAnalysis,
             _: &ArchiveLineEndings,
             _: Option<&[u8]>,
+            _: Option<&[u8]>,
             _: Option<&ApiVersionEvidence>,
         ) -> Result<SourceCorrespondence> {
             Ok(self.correspondence.clone())
@@ -503,6 +514,10 @@ mod tests {
             DecisionReason::NewPackage,
             DecisionReason::ExplicitCandidate,
         ];
+        plan.candidates[0]
+            .reasons
+            .push(DecisionReason::ManifestDisagreement);
+        plan.candidates[0].reasons.sort_unstable();
         let output = root.join("review");
         materialize_recomputed_candidate(
             &plan,
@@ -515,6 +530,13 @@ mod tests {
                     comparison: Some(ComparisonReport {
                         path_in_vcs: String::new(),
                         located_path: false,
+                        manifest_findings: vec![super::super::ManifestFinding {
+                            field: "lib.path".to_owned(),
+                            kind: super::super::packaged_manifest::ManifestFindingKind::Different,
+                            detail: None,
+                            packaged: Some("\"src/other.rs\"".to_owned()),
+                            original: Some("\"src/lib.rs\"".to_owned()),
+                        }],
                         files: vec![FileComparison {
                             archive_path: "lib.rs".to_owned(),
                             expected_path: Some("lib.rs".to_owned()),
@@ -544,6 +566,14 @@ mod tests {
         assert!(report.contains("[source-comparison]"), "{report}");
         assert!(report.contains("archive-path = \"lib.rs\""), "{report}");
         assert!(report.contains("disposition = \"match\""), "{report}");
+        assert!(
+            report.contains("[[source-comparison.manifest-findings]]"),
+            "{report}"
+        );
+        assert!(report.contains("field = \"lib.path\""), "{report}");
+        assert!(report.contains("kind = \"different\""), "{report}");
+        assert!(report.contains("packaged = '\"src/other.rs\"'"), "{report}");
+        assert!(report.contains("original = '\"src/lib.rs\"'"), "{report}");
         fs::remove_dir_all(root).unwrap();
     }
 

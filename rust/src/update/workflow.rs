@@ -219,6 +219,7 @@ pub(crate) trait PlannerResolver {
         archive: &ArchiveAnalysis,
         line_endings: &ArchiveLineEndings,
         original_manifest: Option<&[u8]>,
+        packaged_manifest: Option<&[u8]>,
         api: Option<&super::ApiVersionEvidence>,
     ) -> Result<SourceCorrespondence>;
 }
@@ -248,9 +249,16 @@ impl PlannerResolver for LivePlannerResolver {
         archive: &ArchiveAnalysis,
         line_endings: &ArchiveLineEndings,
         original_manifest: Option<&[u8]>,
+        packaged_manifest: Option<&[u8]>,
         api: Option<&super::ApiVersionEvidence>,
     ) -> Result<SourceCorrespondence> {
-        verify_source_correspondence(archive, line_endings, original_manifest, api)
+        verify_source_correspondence(
+            archive,
+            line_endings,
+            original_manifest,
+            packaged_manifest,
+            api,
+        )
     }
 }
 
@@ -932,6 +940,7 @@ fn build_candidate<R: PlannerResolver>(
 struct ArchiveEvidence {
     candidate: ArchiveAnalysis,
     candidate_manifest: Option<Vec<u8>>,
+    candidate_packaged_manifest: Option<Vec<u8>>,
     candidate_line_endings: ArchiveLineEndings,
     base_summary: Option<ArchiveSummary>,
     delta: Option<super::ArchiveDelta>,
@@ -964,6 +973,7 @@ fn collect_archive_evidence<R: PlannerResolver>(
     Ok(ArchiveEvidence {
         candidate: candidate.analysis,
         candidate_manifest: candidate.original_manifest,
+        candidate_packaged_manifest: candidate.packaged_manifest,
         candidate_line_endings: candidate.line_endings,
         base_summary,
         delta,
@@ -974,6 +984,7 @@ fn collect_archive_evidence<R: PlannerResolver>(
 struct InspectedArchive {
     analysis: ArchiveAnalysis,
     original_manifest: Option<Vec<u8>>,
+    packaged_manifest: Option<Vec<u8>>,
     line_endings: ArchiveLineEndings,
 }
 
@@ -993,11 +1004,12 @@ fn fetch_and_inspect_archive<R: PlannerResolver>(
         "{role} archive checksum differs from sparse row for {name} {version}"
     );
     let mut inspection =
-        inspect_crate_archive_capturing(name, version, &bytes, &["Cargo.toml.orig"])
+        inspect_crate_archive_capturing(name, version, &bytes, &["Cargo.toml.orig", "Cargo.toml"])
             .with_context(|| format!("inspect {role} archive {name} {version}"))?;
     Ok(InspectedArchive {
         analysis: inspection.analysis,
         original_manifest: inspection.captured.remove("Cargo.toml.orig"),
+        packaged_manifest: inspection.captured.remove("Cargo.toml"),
         line_endings: inspection.line_endings,
     })
 }
@@ -1096,6 +1108,7 @@ fn collect_source_evidence<R: PlannerResolver>(
                 &archives.candidate,
                 &archives.candidate_line_endings,
                 archives.candidate_manifest.as_deref(),
+                archives.candidate_packaged_manifest.as_deref(),
                 api.map(|value| &value.candidate),
             )
             .unwrap_or_else(|error| {
@@ -1172,6 +1185,22 @@ fn log_source_correspondence(name: &str, version: &Version, correspondence: &Sou
                 located_path = comparison.located_path,
                 differences = %differences,
                 "source correspondence found archive members that differ or are missing"
+            );
+        }
+        // Every finding the two manifests produced, one structured line each: a review reads the
+        // field, its kind and both values, and the shipped values are bounded per field.
+        for finding in &comparison.manifest_findings {
+            warn!(
+                package = name,
+                version = %version,
+                path_in_vcs = %comparison.path_in_vcs,
+                located_path = comparison.located_path,
+                field = %finding.field,
+                kind = ?finding.kind,
+                detail = finding.detail.unwrap_or(""),
+                packaged = finding.packaged.as_deref().unwrap_or(""),
+                original = finding.original.as_deref().unwrap_or(""),
+                "the packaged manifest and Cargo.toml.orig produced a finding"
             );
         }
         let findings = comparison.describe_findings();
@@ -1407,6 +1436,7 @@ fn decision_for_reasons(reasons: &BTreeSet<DecisionReason>) -> UpdateDecision {
                 | DecisionReason::SourceUnavailable
                 | DecisionReason::SourceLineEndings
                 | DecisionReason::SourceFileMode
+                | DecisionReason::ManifestDisagreement
         )
     }) {
         UpdateDecision::ReviewRequired
@@ -1439,6 +1469,25 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::schema::{Approval, HomesFile, PackageHome, PackageKey, RegistriesFile};
+
+    #[test]
+    fn manifest_disagreement_alone_requires_review() {
+        assert_eq!(
+            decision_for_reasons(&BTreeSet::from([DecisionReason::ManifestDisagreement])),
+            UpdateDecision::ReviewRequired
+        );
+    }
+
+    #[test]
+    fn manifest_disagreement_does_not_override_a_block() {
+        assert_eq!(
+            decision_for_reasons(&BTreeSet::from([
+                DecisionReason::ManifestDisagreement,
+                DecisionReason::UnknownDependencyHome,
+            ])),
+            UpdateDecision::Blocked
+        );
+    }
 
     fn planning_catalog() -> Catalog {
         let category: crate::category::CategoryId = "universe/general".parse().unwrap();
