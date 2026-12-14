@@ -121,6 +121,9 @@ impl IndexRecord {
     /// Returns normalized dependency metadata in stable order.
     ///
     /// Renamed dependencies are keyed by their actual `package` identity rather than their local alias.
+    /// Cargo reads a dependency's features as a set, and crates.io rows list one twice often enough
+    /// that this reader sorts and removes the repeats instead of refusing the row: only this parsed
+    /// view changes, while the retained row keeps its own bytes.
     ///
     /// # Errors
     ///
@@ -151,10 +154,7 @@ impl IndexRecord {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             features.sort();
-            ensure!(
-                features.windows(2).all(|window| window[0] != window[1]),
-                "index dependency repeats a feature"
-            );
+            features.dedup();
             let kind = match object.get("kind") {
                 Some(Value::Null) | None => "normal".to_owned(),
                 Some(Value::String(value))
@@ -706,6 +706,27 @@ mod tests {
         assert_eq!(dependencies[1].name, "z-alias");
         assert_eq!(dependencies[1].package, "real-z");
         assert_eq!(dependencies[1].features, ["one", "two"]);
+    }
+
+    #[test]
+    fn dependency_features_are_read_as_the_set_cargo_resolves() {
+        let repeated = IndexRecord::parse(
+            br#"{"name":"demo","vers":"1.0.0","deps":[{"name":"tinyvec","req":"^1","features":["alloc","alloc"],"optional":false,"default_features":true,"target":null,"kind":"normal","registry":null}],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{},"yanked":false}"#,
+        )
+        .unwrap();
+        repeated.validate_structure().unwrap();
+        let once = IndexRecord::parse(
+            br#"{"name":"demo","vers":"1.0.0","deps":[{"name":"tinyvec","req":"^1","features":["alloc"],"optional":false,"default_features":true,"target":null,"kind":"normal","registry":null}],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{},"yanked":false}"#,
+        )
+        .unwrap();
+
+        assert_eq!(repeated.dependencies().unwrap()[0].features, ["alloc"]);
+        assert_eq!(
+            repeated.dependencies().unwrap(),
+            once.dependencies().unwrap(),
+            "a repeated feature may not change the parsed view"
+        );
+        assert_eq!(repeated.dependency_edges().unwrap().len(), 1);
     }
 
     #[test]

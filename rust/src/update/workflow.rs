@@ -366,6 +366,18 @@ pub(crate) fn recompute_admission_plan_with<R: PlannerResolver>(
             candidate.name,
             candidate.candidate.version
         );
+        // A request admits the version crates.io lists, and build metadata belongs to that exact
+        // string even though it does not distinguish the Cargo identity the request is keyed by.
+        let requested = request
+            .version
+            .as_ref()
+            .context("admission request has no exact version")?;
+        ensure!(
+            requested == &candidate.candidate.version,
+            "admission request version {requested} for {} differs from the crates.io version {}",
+            candidate.name,
+            candidate.candidate.version
+        );
     }
     Ok(plan)
 }
@@ -1677,6 +1689,41 @@ mod tests {
         assert_eq!(delta.added.len(), 2);
         assert_eq!(delta.removed.len(), 1);
         assert_eq!(delta.new_packages, ["new-package"]);
+    }
+
+    fn dependency_feature_row(features: &str) -> crate::index::IndexRecord {
+        let row = format!(
+            concat!(
+                r#"{{"name":"demo","vers":"1.0.0","deps":[{{"name":"tinyvec","req":"^1","#,
+                r#""features":{},"optional":false,"default_features":true,"target":null,"#,
+                r#""kind":"normal","registry":null}}],"cksum":"{}","features":{{}},"yanked":false}}"#,
+            ),
+            features,
+            "00".repeat(32)
+        );
+        let record = crate::index::IndexRecord::parse(row.as_bytes()).unwrap();
+        record.validate_structure().unwrap();
+        record
+    }
+
+    #[test]
+    fn a_repeated_dependency_feature_leaves_an_empty_dependency_delta() {
+        let base = dependency_set(
+            &dependency_feature_row(r#"["alloc"]"#)
+                .dependencies()
+                .unwrap(),
+        )
+        .unwrap();
+        let candidate = dependency_set(
+            &dependency_feature_row(r#"["alloc","alloc"]"#)
+                .dependencies()
+                .unwrap(),
+        )
+        .unwrap();
+        let delta = dependency_delta(&base, &candidate);
+        assert!(delta.added.is_empty(), "added: {:?}", delta.added);
+        assert!(delta.removed.is_empty(), "removed: {:?}", delta.removed);
+        assert!(delta.new_packages.is_empty());
     }
 
     #[test]

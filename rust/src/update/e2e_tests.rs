@@ -855,6 +855,7 @@ struct FixturePackage {
     published_at: String,
     yanked: bool,
     dependencies: Vec<String>,
+    dependency_features: Vec<String>,
 }
 
 impl FixturePackage {
@@ -868,11 +869,21 @@ impl FixturePackage {
             published_at: "2020-01-01T00:00:00Z".to_owned(),
             yanked: false,
             dependencies: Vec::new(),
+            dependency_features: Vec::new(),
         }
     }
 
     fn with_dependency(mut self, package: &str) -> Self {
         self.dependencies.push(package.to_owned());
+        self
+    }
+
+    /// Lists these features on the first dependency, in this order and with any repeat.
+    fn with_dependency_features(mut self, features: &[&str]) -> Self {
+        self.dependency_features = features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect();
         self
     }
 
@@ -887,18 +898,31 @@ impl FixturePackage {
     }
 
     fn source_row(&self) -> Vec<u8> {
+        let dependencies = self
+            .dependencies
+            .iter()
+            .enumerate()
+            .map(|(index, package)| {
+                let features = if index == 0 {
+                    self.dependency_features.clone()
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "name": package,
+                    "req": "^1",
+                    "features": features,
+                    "optional": false,
+                    "default_features": true,
+                    "target": null,
+                    "kind": "normal",
+                })
+            })
+            .collect::<Vec<_>>();
         let mut source_row = serde_json::to_vec(&json!({
             "name": self.name,
             "vers": self.version.to_string(),
-            "deps": self.dependencies.iter().map(|package| json!({
-                "name": package,
-                "req": "^1",
-                "features": [],
-                "optional": false,
-                "default_features": true,
-                "target": null,
-                "kind": "normal",
-            })).collect::<Vec<_>>(),
+            "deps": dependencies,
             "cksum": sha256_bytes(&self.archive),
             "features": {},
             "yanked": self.yanked,
@@ -1733,4 +1757,334 @@ fn exact_planning_refuses_an_existing_template_path_before_any_fetch() {
         runtime.history_calls.get() > 0,
         "update-plan fetches its evidence before refusing the existing path"
     );
+}
+
+#[test]
+fn a_candidate_row_that_repeats_a_dependency_feature_plans_and_applies() {
+    let temporary = TemporaryDirectory::new("pkgre-admission-repeated-feature");
+    let catalog_root = temporary.path().join("catalog");
+    write_catalog(&catalog_root, &["demo", "tinyvec"]);
+    lock::reconcile(&catalog_root).unwrap();
+    let fixture = FixtureResolver::new(vec![
+        FixturePackage::new("demo", "1.0.0", "src/lib.rs", b"pub fn demo() {}\n")
+            .with_dependency("tinyvec")
+            .with_dependency_features(&["alloc"]),
+        FixturePackage::new("demo", "1.0.1", "src/lib.rs", b"pub fn demo() {}\n")
+            .with_dependency("tinyvec")
+            .with_dependency_features(&["alloc", "alloc"]),
+    ]);
+    let seed = temporary.path().join("2026-08-23-demo.toml");
+    plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &Version::parse("1.0.0").unwrap(),
+        &seed,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    apply_admission_manifest_with(
+        &catalog_root,
+        &seed,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+
+    let version = Version::parse("1.0.1").unwrap();
+    let manifest_path = temporary.path().join("2026-08-24-demo.toml");
+    let plan = plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &version,
+        &manifest_path,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    let candidate = &plan.candidates[0];
+    assert_eq!(candidate.candidate.version, version);
+    assert!(
+        candidate.dependencies.added.is_empty()
+            && candidate.dependencies.removed.is_empty()
+            && candidate.dependencies.new_packages.is_empty(),
+        "a feature listed twice is no dependency change: {:?}",
+        candidate.dependencies
+    );
+    let template = fs::read_to_string(&manifest_path).unwrap();
+    assert!(template.contains("version = \"1.0.1\""), "{template}");
+
+    let mut manifest = load_admission_manifest(&manifest_path).unwrap();
+    manifest.entries[0].evidence = vec![AdmissionEvidence::ManualFullArchive {
+        note: "Reviewed every regular archive member and relevant metadata.".to_owned(),
+    }];
+    fs::write(
+        &manifest_path,
+        serialize_admission_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let summary = apply_admission_manifest_with(
+        &catalog_root,
+        &manifest_path,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary.packages_added, 1);
+    assert_admitted_catalog(
+        &catalog_root,
+        &fixture,
+        &[("demo", "1.0.1", "main/general")],
+        "2026-08-24-demo",
+    );
+    crate::check::check(&catalog_root).unwrap();
+    assert_render_and_lock_convergence(&catalog_root, &temporary.path().join("site"));
+}
+
+/// One held identity and its candidate, both carrying the build metadata crates.io lists.
+fn build_metadata_fixture() -> FixtureResolver {
+    FixtureResolver::new(vec![
+        FixturePackage::new(
+            "demo",
+            "1.0.0+spec-1.0.0",
+            "src/lib.rs",
+            b"pub fn demo() {}\n",
+        )
+        .with_published_at("2021-01-01T00:00:00Z"),
+        FixturePackage::new(
+            "demo",
+            "1.0.1+spec-1.1.0",
+            "src/lib.rs",
+            b"pub fn demo() {}\n",
+        )
+        .with_published_at("2022-01-01T00:00:00Z"),
+    ])
+}
+
+/// Plans and admits one held identity, so a later exact request has a base in its own lane.
+fn admit_held_identity(
+    templates: &Path,
+    catalog_root: &Path,
+    fixture: &FixtureResolver,
+    version: &Version,
+    stem: &str,
+) {
+    let path = templates.join(format!("{stem}.toml"));
+    let plan = plan_exact_update_with(
+        catalog_root,
+        "demo",
+        version,
+        &path,
+        fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.candidates[0].candidate.version, *version);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("version = \"{version}\"")),
+        "the template carries the exact crates.io version"
+    );
+    apply_admission_manifest_with(
+        catalog_root,
+        &path,
+        fixture,
+        fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_candidate_with_build_metadata_plans_inspects_applies_and_checks() {
+    let temporary = TemporaryDirectory::new("pkgre-admission-build-metadata");
+    let catalog_root = temporary.path().join("catalog");
+    write_catalog(&catalog_root, &["demo"]);
+    lock::reconcile(&catalog_root).unwrap();
+    let held = Version::parse("1.0.0+spec-1.0.0").unwrap();
+    let version = Version::parse("1.0.1+spec-1.1.0").unwrap();
+    let fixture = build_metadata_fixture();
+    admit_held_identity(
+        temporary.path(),
+        &catalog_root,
+        &fixture,
+        &held,
+        "2026-08-23-demo",
+    );
+
+    let manifest_path = temporary.path().join("2026-08-24-demo.toml");
+    let plan = plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &version,
+        &manifest_path,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    let candidate = &plan.candidates[0];
+    assert_eq!(candidate.activity, PackageActivity::Active);
+    assert_eq!(candidate.candidate.version, version);
+    assert_eq!(candidate.base.as_ref().unwrap().version, held);
+    assert!(candidate.archive_delta.is_some());
+    let template = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        template.contains("version = \"1.0.1+spec-1.1.0\""),
+        "{template}"
+    );
+    assert_eq!(
+        load_admission_manifest(&manifest_path).unwrap().entries[0].version,
+        Some(version.clone())
+    );
+
+    let review = temporary.path().join("review");
+    inspect_update_candidate_with(
+        &catalog_root,
+        &manifest_path,
+        "demo",
+        &version,
+        &review,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert!(review.join("candidate.crate").is_file());
+    assert!(review.join("base.crate").is_file());
+
+    let mut manifest = load_admission_manifest(&manifest_path).unwrap();
+    manifest.entries[0].evidence = vec![AdmissionEvidence::ManualFullArchive {
+        note: "Reviewed every regular archive member and relevant metadata.".to_owned(),
+    }];
+    fs::write(
+        &manifest_path,
+        serialize_admission_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let summary = apply_admission_manifest_with(
+        &catalog_root,
+        &manifest_path,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary.packages_added, 1);
+    assert_admitted_catalog(
+        &catalog_root,
+        &fixture,
+        &[("demo", "1.0.0+spec-1.0.0", "main/general")],
+        "2026-08-23-demo",
+    );
+    assert_admitted_catalog(
+        &catalog_root,
+        &fixture,
+        &[("demo", "1.0.1+spec-1.1.0", "main/general")],
+        "2026-08-24-demo",
+    );
+    crate::check::check(&catalog_root).unwrap();
+    assert_render_and_lock_convergence(&catalog_root, &temporary.path().join("site"));
+}
+
+#[test]
+fn a_build_metadata_request_must_name_the_exact_crates_io_version() {
+    let temporary = TemporaryDirectory::new("pkgre-admission-build-metadata-refused");
+    let catalog_root = temporary.path().join("catalog");
+    write_catalog(&catalog_root, &["demo"]);
+    lock::reconcile(&catalog_root).unwrap();
+    let held = Version::parse("1.0.0+spec-1.0.0").unwrap();
+    let version = Version::parse("1.0.1+spec-1.1.0").unwrap();
+    let fixture = build_metadata_fixture();
+    admit_held_identity(
+        temporary.path(),
+        &catalog_root,
+        &fixture,
+        &held,
+        "2026-08-23-demo",
+    );
+    let manifest_path = temporary.path().join("2026-08-24-demo.toml");
+    plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &version,
+        &manifest_path,
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    let before = snapshot_tree(&catalog_root).unwrap();
+
+    let other = Version::parse("1.0.1+other").unwrap();
+    let mut manifest = load_admission_manifest(&manifest_path).unwrap();
+    manifest.entries[0].version = Some(other.clone());
+    let other_path = temporary.path().join("2026-08-24-demo-other.toml");
+    fs::write(
+        &other_path,
+        serialize_admission_manifest(&manifest).unwrap(),
+    )
+    .unwrap();
+    let error = apply_admission_manifest_with(
+        &catalog_root,
+        &other_path,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(
+            "admission request version 1.0.1+other for demo differs from the crates.io version \
+             1.0.1+spec-1.1.0"
+        ),
+        "unexpected error: {error:#}"
+    );
+    let error = inspect_update_candidate_with(
+        &catalog_root,
+        &other_path,
+        "demo",
+        &other,
+        &temporary.path().join("review"),
+        &fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("differs from the crates.io version"),
+        "unexpected error: {error:#}"
+    );
+    assert!(!temporary.path().join("review").exists());
+
+    let duplicate = temporary.path().join("2026-08-24-demo-duplicate.toml");
+    fs::write(
+        &duplicate,
+        concat!(
+            "schema = 2\n\n",
+            "[[admit]]\n",
+            "category = \"main/general\"\n",
+            "name = \"demo\"\n",
+            "version = \"1.0.1+other\"\n\n",
+            "[[admit]]\n",
+            "category = \"main/general\"\n",
+            "name = \"demo\"\n",
+            "version = \"1.0.1+spec-1.1.0\"\n",
+        ),
+    )
+    .unwrap();
+    let error = apply_admission_manifest_with(
+        &catalog_root,
+        &duplicate,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("admission repeats Cargo identity demo 1.0.1+spec-1.1.0"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(snapshot_tree(&catalog_root).unwrap(), before);
 }

@@ -249,14 +249,22 @@ fn validate_candidate_lock(
         approval.registry == candidate.registry
             && approval.category.to_string() == candidate.category
             && approval.name == candidate.name
-            && version_identity(&approval.version)
-                == version_identity(&candidate.candidate.version)
             && approval.archive_sha256 == candidate.candidate.crate_sha256
             && approval.index_record_sha256 == candidate.candidate.source_row_sha256
             && approval.admission_sha256.as_deref() == Some(batch_hash)
             && matches!(approval.source, Source::CratesIo),
         "admission facts {} differ from immutable locked route, identity, hashes, or batch binding",
         path.display()
+    );
+    // The approval was found under the candidate's normalized Cargo identity, which keeps the
+    // lookup unique; the version each side admits is the exact crates.io spelling, build metadata
+    // included, so the two strings have to agree as well.
+    ensure!(
+        approval.version == candidate.candidate.version,
+        "admission facts {} lock version {} differs from the candidate version {}",
+        path.display(),
+        approval.version,
+        candidate.candidate.version
     );
     Ok(())
 }
@@ -359,6 +367,21 @@ fn validate_admission_lock(
         ensure!(
             request.name == candidate.name && request.category.to_string() == candidate.category,
             "generated facts route differs from request for {} {}",
+            candidate.name,
+            candidate.candidate.version
+        );
+        // The lookup keys each request by its normalized Cargo identity, which keeps the batch
+        // unique; the version the request names has to be the exact crates.io spelling the
+        // candidate admits, build metadata included.
+        let requested = request.version.as_ref().with_context(|| {
+            format!(
+                "generated admission request for {} {} has no exact version",
+                candidate.name, candidate.candidate.version
+            )
+        })?;
+        ensure!(
+            requested == &candidate.candidate.version,
+            "generated admission request version {requested} for {} differs from the candidate version {}",
             candidate.name,
             candidate.candidate.version
         );
@@ -607,6 +630,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_request_and_a_lock_version_must_equal_the_candidate_version() {
+        let mut mismatched = manifest();
+        mismatched.entries[0].version = Some(Version::parse("1.0.0+local").unwrap());
+        let refused = prepare_admission_lock(
+            &mismatched,
+            &plan(),
+            &UtcTimestamp::parse("2025-02-01T02:00:00Z").unwrap(),
+        );
+        assert!(
+            refused.is_err(),
+            "a request naming another version of the identity must be refused"
+        );
+        let error = refused.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("differs from the candidate version"),
+            "unexpected error: {error:#}"
+        );
+
+        let root = temporary_directory("lock-version");
+        let manifest = manifest();
+        let manifest_bytes = super::super::serialize_admission_manifest(&manifest).unwrap();
+        let (lock_bytes, binding) = prepare_admission_lock(
+            &manifest,
+            &plan(),
+            &UtcTimestamp::parse("2025-02-01T02:00:00Z").unwrap(),
+        )
+        .unwrap();
+        write_admission_pair(
+            &root,
+            Path::new("2025-02-01-demo.toml"),
+            &manifest_bytes,
+            &lock_bytes,
+        )
+        .unwrap();
+        validate_admission_inventory(&catalog_for(&root, Some(binding.clone()))).unwrap();
+
+        let mut catalog = catalog_for(&root, Some(binding));
+        catalog.approvals[0].version = Version::parse("1.0.0+local").unwrap();
+        let error = validate_admission_inventory(&catalog).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("differs from the candidate version"),
+            "unexpected error: {error:#}"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn manifest() -> AdmissionManifest {
