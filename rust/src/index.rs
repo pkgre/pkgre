@@ -33,6 +33,21 @@ pub struct IndexDependency {
     pub registry: Option<String>,
 }
 
+/// One dependency edge as Cargo resolves and routes it.
+///
+/// Routing reads an edge's actual package after rename handling and rewrites its source, while a
+/// consumer that asks what a row depends on also needs the requirement and the kind. Every other
+/// dependency field belongs to the checks that own it, so this edge carries only these three.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DependencyEdge {
+    /// Actual package identity after Cargo rename handling.
+    pub package: String,
+    /// Semantic-version requirement text.
+    pub requirement: String,
+    /// Cargo dependency kind, `normal` when the record leaves it null.
+    pub kind: String,
+}
+
 /// Parsed Cargo registry index record that retains all upstream fields.
 #[derive(Clone, Debug)]
 pub struct IndexRecord {
@@ -163,6 +178,55 @@ impl IndexRecord {
         }
         normalized.sort();
         Ok(normalized)
+    }
+
+    /// Returns every dependency edge as Cargo resolves and routes it.
+    ///
+    /// Dependency routing reads each edge's alias and actual package and then rewrites its source;
+    /// a consumer that asks what a row depends on needs the requirement and the kind as well.
+    /// Neither routing nor this reader normalizes the features, the optional flag or the target,
+    /// which [`IndexRecord::validate_structure`] owns, so a row whose features repeat still yields
+    /// its edges.
+    ///
+    /// The record must have passed [`IndexRecord::validate_structure`], which owns the requirement
+    /// and kind checks this reader does not repeat: a kind that is neither null, `normal`, `dev`
+    /// nor `build` is read as written here and refused there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a missing dependency array, an edge that is not an object, or a name,
+    /// package, requirement or kind that is not a string.
+    pub(crate) fn dependency_edges(&self) -> Result<Vec<DependencyEdge>> {
+        let dependencies = self
+            .value
+            .get("deps")
+            .context("index record missing deps")?
+            .as_array()
+            .context("index record deps must be an array")?;
+        let mut edges = Vec::with_capacity(dependencies.len());
+        for dependency in dependencies {
+            let object = dependency
+                .as_object()
+                .context("index dependency must be an object")?;
+            let name = string_field(object, "name")?.to_owned();
+            let package = match object.get("package") {
+                None | Some(Value::Null) => name,
+                Some(Value::String(value)) => value.clone(),
+                Some(_) => bail!("dependency package must be null or a string"),
+            };
+            let requirement = string_field(object, "req")?.to_owned();
+            let kind = match object.get("kind") {
+                Some(Value::Null) | None => "normal".to_owned(),
+                Some(Value::String(value)) => value.clone(),
+                Some(_) => bail!("index dependency kind must be null or a string"),
+            };
+            edges.push(DependencyEdge {
+                package,
+                requirement,
+                kind,
+            });
+        }
+        Ok(edges)
     }
 
     /// Returns the package's native-link identifier when present.
@@ -642,6 +706,40 @@ mod tests {
         assert_eq!(dependencies[1].name, "z-alias");
         assert_eq!(dependencies[1].package, "real-z");
         assert_eq!(dependencies[1].features, ["one", "two"]);
+    }
+
+    #[test]
+    fn dependency_edges_carry_what_routing_reads_of_every_edge() {
+        let record = IndexRecord::parse(
+            br#"{"name":"demo","vers":"1.0.0","deps":[{"name":"alias","package":"real","req":"^1","features":["simd","simd"],"optional":false,"default_features":true,"target":null,"kind":"normal","registry":null},{"name":"build-only","req":"=2.0.0","features":[],"optional":true,"default_features":false,"target":"cfg(unix)","kind":"build","registry":null},{"name":"dev-only","req":"*","features":[],"optional":false,"default_features":true,"target":null,"kind":"dev","registry":null},{"name":"defaulted","req":"1","features":[],"optional":false,"default_features":true,"target":null,"kind":null,"registry":null}],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{},"yanked":false}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            record.dependency_edges().unwrap(),
+            vec![
+                DependencyEdge {
+                    package: "real".to_owned(),
+                    requirement: "^1".to_owned(),
+                    kind: "normal".to_owned(),
+                },
+                DependencyEdge {
+                    package: "build-only".to_owned(),
+                    requirement: "=2.0.0".to_owned(),
+                    kind: "build".to_owned(),
+                },
+                DependencyEdge {
+                    package: "dev-only".to_owned(),
+                    requirement: "*".to_owned(),
+                    kind: "dev".to_owned(),
+                },
+                DependencyEdge {
+                    package: "defaulted".to_owned(),
+                    requirement: "1".to_owned(),
+                    kind: "normal".to_owned(),
+                },
+            ]
+        );
     }
 
     #[test]

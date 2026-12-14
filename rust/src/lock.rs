@@ -12,6 +12,7 @@ use tracing::warn;
 
 use crate::artifact::{ArtifactMap, sha256_bytes};
 use crate::category::CategoryId;
+use crate::check::validate_no_stranded_dependents;
 use crate::download::{DOWNLOAD_CATALOG_FILE, DownloadCatalog, MAX_DOWNLOAD_CATALOG_BYTES};
 use crate::import;
 use crate::index::IndexRecord;
@@ -399,7 +400,11 @@ fn reconcile_with_mode<R: Resolver, N: Renamer>(
     let downloads = DownloadCatalog::from_catalog(&next_catalog).canonical_bytes()?;
     let downloads_changed = generated_download_catalog_differs(&root, &downloads)?;
     if !lock_changed && !uses_legacy_archives && !downloads_changed {
-        Catalog::load(&root).context("strictly reload unchanged catalog")?;
+        let catalog = Catalog::load(&root).context("strictly reload unchanged catalog")?;
+        // A no-op `lock` writes nothing, so the catalog it would leave is the one it read: judge
+        // that state too, as `check` does, rather than only the state a change would produce.
+        let artifacts = ArtifactMap::load(&catalog)?;
+        validate_no_stranded_dependents(&catalog, &artifacts)?;
         return Ok(summary);
     }
 
@@ -1159,7 +1164,8 @@ fn validate_existing_objects_and_rows(catalog: &Catalog, policy: &Policy) -> Res
 
 fn validate_strict_objects_and_rows(catalog: &Catalog, policy: &Policy) -> Result<()> {
     let artifacts = ArtifactMap::load(catalog)?;
-    validate_routed_rows(catalog, policy, &artifacts)
+    validate_routed_rows(catalog, policy, &artifacts)?;
+    validate_no_stranded_dependents(catalog, &artifacts)
 }
 
 /// Verifies the routed row hash and dependency edges of every locked identity.
