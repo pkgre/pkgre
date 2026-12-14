@@ -100,19 +100,24 @@ impl SourceCorrespondence {
     }
 
     /// The review reasons the promoted comparison's own findings call for: the members that differ
-    /// from the tree only in their line endings, and those that differ only in their executable bit.
+    /// from the tree only in their line endings, those that differ only in their executable bit,
+    /// and a packaged manifest that disagrees with the `Cargo.toml.orig` it was packaged with.
     ///
-    /// A comparison that also found an unexplained difference is a mismatch, so its findings are
-    /// evidence for the reviewer rather than reasons of their own.
+    /// The first two are findings of a comparison that otherwise matched: a comparison that also
+    /// found an unexplained difference is a mismatch, so they are evidence for the reviewer rather
+    /// than reasons of their own. A manifest disagreement is a fact about the archive either way,
+    /// and it is never a block of its own.
     pub(crate) fn finding_reasons(&self) -> Vec<DecisionReason> {
-        let Some(comparison) = self
-            .comparison
-            .as_ref()
-            .filter(|comparison| comparison.matched())
-        else {
+        let Some(comparison) = self.comparison.as_ref() else {
             return Vec::new();
         };
         let mut reasons = Vec::new();
+        if !comparison.manifest_findings.is_empty() {
+            reasons.push(DecisionReason::ManifestDisagreement);
+        }
+        if !comparison.matched() {
+            return reasons;
+        }
         if comparison.has_line_endings() {
             reasons.push(DecisionReason::SourceLineEndings);
         }
@@ -127,10 +132,13 @@ impl SourceCorrespondence {
 ///
 /// `line_endings` holds each archive member's digest once every CRLF becomes LF: the analysis keeps
 /// only the members' own digests, so without it the comparison cannot tell a member that differs
-/// only in its line endings from one that differs in bytes. Missing/unsupported anchors and public
-/// fetch failures produce `Unavailable`; an anchor disagreement or unexplained archive-to-tree
-/// difference produces `Mismatch`. Candidate code, hooks, checkouts, submodules, and build tools are
-/// never executed.
+/// only in its line endings from one that differs in bytes. `original_manifest` and
+/// `packaged_manifest` are the archive's root `Cargo.toml.orig` and the `Cargo.toml` Cargo wrote
+/// beside it, which the comparison also holds against each other: a field that decides a build and
+/// still disagrees is a review finding of its own. Missing/unsupported anchors and public fetch
+/// failures produce `Unavailable`; an anchor disagreement or unexplained archive-to-tree difference
+/// produces `Mismatch`. Candidate code, hooks, checkouts, submodules, and build tools are never
+/// executed.
 ///
 /// # Errors
 ///
@@ -139,6 +147,7 @@ pub fn verify_source_correspondence(
     archive: &ArchiveAnalysis,
     line_endings: &ArchiveLineEndings,
     original_manifest: Option<&[u8]>,
+    packaged_manifest: Option<&[u8]>,
     api: Option<&ApiVersionEvidence>,
 ) -> Result<SourceCorrespondence> {
     let Some(api) = api else {
@@ -218,6 +227,7 @@ pub fn verify_source_correspondence(
         archive,
         line_endings,
         original_manifest,
+        packaged_manifest,
         &checkout,
         &Deadline::new(MAX_COMPARISON_DURATION),
     )
@@ -241,6 +251,7 @@ fn promote_source(
     archive: &ArchiveAnalysis,
     line_endings: &ArchiveLineEndings,
     original_manifest: Option<&[u8]>,
+    packaged_manifest: Option<&[u8]>,
     tree: &dyn GitTree,
     deadline: &Deadline,
 ) -> Result<SourceCorrespondence> {
@@ -248,6 +259,7 @@ fn promote_source(
         archive,
         line_endings,
         original_manifest,
+        packaged_manifest,
         anchor.path_in_vcs,
         tree,
         deadline,
@@ -299,6 +311,9 @@ impl std::error::Error for Unavailable {}
 fn unavailable_error(reason: &'static str) -> anyhow::Error {
     anyhow::Error::new(Unavailable { reason })
 }
+
+#[cfg(test)]
+pub(crate) use tests::{promote_for_tests, vcs_claim};
 
 /// Whether one comparison error is an exhausted budget.
 fn is_deadline_error(error: &anyhow::Error) -> bool {
@@ -392,6 +407,12 @@ pub(crate) struct ComparisonReport {
     pub(crate) located_path: bool,
     /// Every archive member, in archive order.
     pub(crate) files: Vec<FileComparison>,
+    /// Every finding the packaged `Cargo.toml` and the `Cargo.toml.orig` beside it produced: a
+    /// field that disagrees, something the archive does not hold, a shape Cargo would reject, or a
+    /// value the comparison cannot normalize. Absent from the report when there are none, so an
+    /// agreeing comparison keeps its bytes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) manifest_findings: Vec<super::ManifestFinding>,
 }
 
 impl ComparisonReport {
@@ -592,8 +613,14 @@ trait GitTree {
     /// The entry at exactly `path`, following no symbolic link.
     fn entry(&self, path: &str) -> Result<Option<TreeEntry>>;
 
-    /// The bytes of the regular file at exactly `path`.
-    fn file_content(&self, path: &str) -> Result<Option<Vec<u8>>>;
+    /// Like [`GitTree::entry`], bounded by the comparison's remaining deadline.
+    fn entry_with_deadline(&self, path: &str, deadline: &Deadline) -> Result<Option<TreeEntry>> {
+        let _ = deadline;
+        self.entry(path)
+    }
+
+    /// The bytes of the regular file at exactly `path`, read within the comparison's deadline.
+    fn file_content(&self, path: &str, deadline: &Deadline) -> Result<Option<Vec<u8>>>;
 
     /// The bytes of one blob object of this tree.
     fn blob(&self, object: &str) -> Result<Vec<u8>>;
@@ -710,10 +737,25 @@ impl Deadline {
     }
 
     fn check(&self) -> Result<()> {
-        if self.started.elapsed() > self.limit {
+        if self.remaining().is_zero() {
             return Err(unavailable_error(DEADLINE_REASON));
         }
         Ok(())
+    }
+
+    /// The time this comparison has left.
+    fn remaining(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    /// The time one Git call may take: no more than the comparison has left, and at least a call
+    /// that is already over its budget fails at once.
+    fn budget(&self) -> Duration {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Duration::from_millis(1);
+        }
+        remaining.min(GIT_COMMAND_TIMEOUT)
     }
 }
 
@@ -1013,7 +1055,10 @@ impl<'a> TreeResolver<'a> {
         if let Some(modules) = self.gitmodules.borrow().as_ref() {
             return Ok(modules.clone());
         }
-        let modules = match self.root.file_content(".gitmodules")? {
+        let modules = match self
+            .root
+            .file_content(".gitmodules", &Deadline::new(GIT_COMMAND_TIMEOUT))?
+        {
             Some(bytes) => parse_gitmodules(&bytes),
             None => BTreeMap::new(),
         };
@@ -1127,6 +1172,7 @@ fn compare_archive_to_tree(
     archive: &ArchiveAnalysis,
     line_endings: &ArchiveLineEndings,
     original_manifest: Option<&[u8]>,
+    packaged_manifest: Option<&[u8]>,
     path_in_vcs: Option<&str>,
     tree: &dyn GitTree,
     deadline: &Deadline,
@@ -1135,6 +1181,7 @@ fn compare_archive_to_tree(
         archive,
         line_endings,
         original_manifest,
+        packaged_manifest,
         path_in_vcs,
         tree,
         deadline,
@@ -1153,6 +1200,7 @@ fn build_comparison_report(
     archive: &ArchiveAnalysis,
     line_endings: &ArchiveLineEndings,
     original_manifest: Option<&[u8]>,
+    packaged_manifest: Option<&[u8]>,
     path_in_vcs: Option<&str>,
     tree: &dyn GitTree,
     deadline: &Deadline,
@@ -1189,10 +1237,20 @@ fn build_comparison_report(
         }
         files.push(member);
     }
+    // The members are compared first, and their outcome stands: the workspace lookup and the
+    // manifest comparison that need it run afterwards, with whatever time the comparison has left.
+    let workspace = workspace_table(tree, &path_in_vcs, original_manifest, deadline);
+    let manifest_findings = super::packaged_manifest::compare(
+        packaged_manifest,
+        original_manifest,
+        &archive_paths,
+        workspace.as_workspace(),
+    );
     let report = ComparisonReport {
         path_in_vcs,
         located_path,
         files,
+        manifest_findings,
     };
     Ok((report, !mismatched))
 }
@@ -1448,10 +1506,11 @@ fn workspace_package_path(
     package_path: &str,
     field: &str,
 ) -> Result<Option<String>> {
+    let deadline = Deadline::new(GIT_COMMAND_TIMEOUT);
     let mut directory = package_path.to_owned();
     for _ in 0..MAX_WORKSPACE_ANCESTORS {
         let manifest_path = join_vcs_path(&directory, "Cargo.toml");
-        if let Some(bytes) = tree.file_content(&manifest_path)? {
+        if let Some(bytes) = tree.file_content(&manifest_path, &deadline)? {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if let Ok(manifest) = toml::from_str::<toml::Value>(text) {
                     if let Some(workspace) = manifest.get("workspace") {
@@ -1474,6 +1533,351 @@ fn workspace_package_path(
         directory = directory_of(&directory).to_owned();
     }
     Ok(None)
+}
+
+/// The workspace the archive's `Cargo.toml.orig` inherits values from.
+///
+/// Cargo resolves a `workspace = true` field against the workspace manifest of the package: the one
+/// `package.workspace` names, the package manifest itself when it declares one, or the nearest
+/// ancestor manifest whose `[workspace]` names the package in `members` and does not `exclude` it.
+/// Cargo also includes the packages its members depend on by path, which no manifest shows on its
+/// own, so an ancestor that neither names nor excludes the package leaves its membership undecided.
+///
+/// The lookup runs only when an inherited field needs it, reads at most one manifest per ancestor
+/// within the comparison's deadline, and never fails the comparison: a lookup that cannot decide is
+/// [`WorkspaceLookup::Unknown`], and the manifest comparison reports an unresolved finding rather
+/// than discarding the evidence the member comparison produced.
+fn workspace_table(
+    tree: &dyn GitTree,
+    package_path: &str,
+    original_manifest: Option<&[u8]>,
+    deadline: &Deadline,
+) -> WorkspaceLookup {
+    if !super::packaged_manifest::needs_workspace(original_manifest) {
+        return WorkspaceLookup::Absent;
+    }
+    let manifest = original_manifest
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| toml::from_str::<toml::Value>(text).ok());
+    // Cargo reads `[project]` as an alias of `[package]` and reads `[package]` when both are
+    // present; the comparison reports the pair conservatively and selects neither, so it reads no
+    // workspace pointer from them.
+    let header = match (
+        manifest
+            .as_ref()
+            .and_then(|manifest| manifest.get("package")),
+        manifest
+            .as_ref()
+            .and_then(|manifest| manifest.get("project")),
+    ) {
+        (None, None) => None,
+        (Some(toml::Value::Table(package)), None) | (None, Some(toml::Value::Table(package))) => {
+            Some(package)
+        }
+        (Some(toml::Value::Table(_)), Some(toml::Value::Table(_))) => {
+            return WorkspaceLookup::Invalid("package-headers-conflict");
+        }
+        _ => return WorkspaceLookup::Invalid("package-header-invalid"),
+    };
+    let pointer = match header.and_then(|package| package.get("workspace")) {
+        None => None,
+        Some(toml::Value::String(declared)) => Some(declared),
+        // Cargo reads the workspace as a path; anything else is not one.
+        Some(_) => return WorkspaceLookup::Unknown("workspace-path-invalid"),
+    };
+    let root = match manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("workspace"))
+    {
+        None => None,
+        Some(toml::Value::Table(_)) => manifest
+            .as_ref()
+            .and_then(|manifest| manifest.get("workspace")),
+        Some(_) => return WorkspaceLookup::Unknown("workspace-manifest-invalid"),
+    };
+    match (pointer, root) {
+        // Cargo refuses a manifest that declares both a workspace pointer and a workspace table,
+        // before either declaration could resolve an inherited field.
+        (Some(_), Some(_)) => {
+            return WorkspaceLookup::Invalid("workspace-declarations-conflict");
+        }
+        (Some(declared), None) => {
+            return explicit_workspace(tree, package_path, declared, deadline);
+        }
+        // The package manifest is the workspace root, so its own table is the one to read, and its
+        // membership declarations are validated as any other workspace's are.
+        (None, Some(workspace)) => {
+            return match workspace_membership(workspace, package_path, package_path) {
+                Membership::Member => WorkspaceLookup::Known(workspace.clone()),
+                Membership::Excluded | Membership::Undecided => {
+                    WorkspaceLookup::Unknown("workspace-membership-unknown")
+                }
+            };
+        }
+        (None, None) => {}
+    }
+    let mut directory = package_path.to_owned();
+    for _ in 0..MAX_WORKSPACE_ANCESTORS {
+        if deadline.check().is_err() {
+            return WorkspaceLookup::Unknown("workspace-lookup-out-of-time");
+        }
+        let manifest_path = join_vcs_path(&directory, "Cargo.toml");
+        // A missing manifest means "look further up". A present entry the lookup does not read (a
+        // symlink, a directory or a submodule) means Cargo may read it and the comparison does not
+        // follow it, so the walk stops rather than skipping the workspace.
+        let manifest = match tree.entry_with_deadline(&manifest_path, deadline) {
+            Ok(Some(TreeEntry::File { .. })) => match tree.file_content(&manifest_path, deadline) {
+                Ok(bytes) => bytes,
+                // A read that failed is not a decision about the package, and one that the
+                // deadline ended is not a read failure.
+                Err(error) => return WorkspaceLookup::Unknown(workspace_read_detail(&error)),
+            },
+            Ok(None) => None,
+            Ok(Some(
+                TreeEntry::Symlink { .. } | TreeEntry::Directory | TreeEntry::Gitlink { .. },
+            )) => return WorkspaceLookup::Unknown("workspace-manifest-unread"),
+            Err(error) => return WorkspaceLookup::Unknown(workspace_read_detail(&error)),
+        };
+        match manifest.as_deref().map(workspace_of) {
+            Some(WorkspaceDeclaration::Valid(workspace)) => {
+                match workspace_membership(&workspace, &directory, package_path) {
+                    Membership::Member => return WorkspaceLookup::Known(workspace),
+                    // Cargo looks past a workspace that excludes the package, and only when the
+                    // exclusion is validated and the membership rules are valid.
+                    Membership::Excluded => {}
+                    Membership::Undecided => {
+                        return WorkspaceLookup::Unknown("workspace-membership-unknown");
+                    }
+                }
+            }
+            // A nearer manifest with a workspace Cargo cannot read stops the search.
+            Some(WorkspaceDeclaration::Invalid) => {
+                return WorkspaceLookup::Unknown("workspace-manifest-invalid");
+            }
+            Some(WorkspaceDeclaration::Absent) | None => {}
+        }
+        if directory.is_empty() {
+            break;
+        }
+        directory = directory_of(&directory).to_owned();
+    }
+    WorkspaceLookup::Absent
+}
+
+/// The reason one workspace manifest read could not be used.
+fn workspace_read_detail(error: &anyhow::Error) -> &'static str {
+    if is_deadline_error(error) {
+        "workspace-lookup-out-of-time"
+    } else {
+        "workspace-read-failed"
+    }
+}
+
+/// The workspace one `package.workspace` path names, when it includes the package.
+fn explicit_workspace(
+    tree: &dyn GitTree,
+    package_path: &str,
+    declared: &str,
+    deadline: &Deadline,
+) -> WorkspaceLookup {
+    let Some(directory) = resolve_repository_path(package_path, declared) else {
+        return WorkspaceLookup::Unknown("workspace-path-unsupported");
+    };
+    if deadline.check().is_err() {
+        return WorkspaceLookup::Unknown("workspace-lookup-out-of-time");
+    }
+    let bytes = match tree.file_content(&join_vcs_path(&directory, "Cargo.toml"), deadline) {
+        Ok(bytes) => bytes,
+        Err(error) => return WorkspaceLookup::Unknown(workspace_read_detail(&error)),
+    };
+    // An explicit path says where the package believes its workspace is; it does not prove the
+    // workspace includes the package, which Cargo checks and refuses when it does not.
+    let workspace = match bytes.as_deref().map(workspace_of) {
+        Some(WorkspaceDeclaration::Valid(workspace)) => workspace,
+        Some(WorkspaceDeclaration::Invalid) => {
+            return WorkspaceLookup::Unknown("workspace-manifest-invalid");
+        }
+        Some(WorkspaceDeclaration::Absent) | None => {
+            return WorkspaceLookup::Unknown("workspace-manifest-unreadable");
+        }
+    };
+    match workspace_membership(&workspace, &directory, package_path) {
+        Membership::Member => WorkspaceLookup::Known(workspace),
+        Membership::Excluded | Membership::Undecided => {
+            WorkspaceLookup::Unknown("workspace-membership-unknown")
+        }
+    }
+}
+
+/// What one workspace manifest's membership rules say about a package directory.
+enum Membership {
+    /// The workspace includes the package.
+    Member,
+    /// The workspace excludes the package, and both rules are valid.
+    Excluded,
+    /// A rule is malformed, or Cargo's implicit membership cannot be decided.
+    Undecided,
+}
+
+/// Reads one workspace manifest's membership rules for a package directory.
+fn workspace_membership(
+    workspace: &toml::Value,
+    workspace_path: &str,
+    package_path: &str,
+) -> Membership {
+    let Some(relative) = relative_path(workspace_path, package_path) else {
+        return Membership::Undecided;
+    };
+    match (
+        workspace_excluded(workspace, &relative),
+        workspace_members(workspace, &relative),
+    ) {
+        (Some(false), Some(true)) => Membership::Member,
+        // Only a workspace that proves the package is not a member is walked past. A matching
+        // exclusion beside a matching member pattern is a conflict Cargo resolves in the nearer
+        // workspace, and undecided evidence proves nothing.
+        (Some(true), Some(false)) => Membership::Excluded,
+        _ => Membership::Undecided,
+    }
+}
+
+/// What the source comparison could learn about one package's workspace.
+enum WorkspaceLookup {
+    /// The `[workspace]` table the package belongs to.
+    Known(toml::Value),
+    /// No ancestor manifest declares a workspace the package belongs to.
+    Absent,
+    /// The lookup could not decide, with the reason.
+    Unknown(&'static str),
+    /// The manifest declares workspace forms Cargo refuses, with the reason.
+    Invalid(&'static str),
+}
+
+impl WorkspaceLookup {
+    /// The lookup as the manifest comparison reads it.
+    fn as_workspace(&self) -> super::packaged_manifest::Workspace<'_> {
+        match self {
+            Self::Known(workspace) => super::packaged_manifest::Workspace::Known(workspace),
+            Self::Absent => super::packaged_manifest::Workspace::Absent,
+            Self::Unknown(detail) => super::packaged_manifest::Workspace::Unknown(detail),
+            Self::Invalid(detail) => super::packaged_manifest::Workspace::Invalid(detail),
+        }
+    }
+}
+
+/// Whether one workspace manifest excludes the package directory.
+///
+/// Only a literal exclusion path proves that Cargo excludes the package. Cargo's exclusion of an
+/// implicit path-dependency member was proven for a literal path only; wildcard exclusions did not
+/// remove such a member in the probe, so any pattern form that could match decides nothing and the
+/// ancestor walk stops. Member glob expansion is a separate rule.
+fn workspace_excluded(workspace: &toml::Value, relative: &str) -> Option<bool> {
+    let Some(patterns) = string_array(workspace.get("exclude")) else {
+        // A workspace that excludes nothing excludes no one; one whose exclusion list Cargo
+        // cannot read decides nothing.
+        return match workspace.get("exclude") {
+            None => Some(false),
+            Some(_) => None,
+        };
+    };
+    if patterns.is_empty() {
+        return Some(false);
+    }
+    let mut undecided = false;
+    for pattern in patterns {
+        match exclusion_matches(pattern, relative) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => undecided = true,
+        }
+    }
+    if undecided { None } else { Some(false) }
+}
+
+/// The components of one literal path, with `.` and empty components dropped.
+fn literal_components(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect()
+}
+
+/// Whether one exclusion pattern proves that the workspace excludes the package, as Cargo does for
+/// a literal path.
+///
+/// Returns `None` for a form the comparison does not implement (a wildcard or character class, an
+/// absolute path, a backslash or `..`): it may cover the package, so it decides nothing. A literal
+/// component that differs before such a form is a definite non-match.
+fn exclusion_matches(pattern: &str, relative: &str) -> Option<bool> {
+    if pattern.starts_with('/') || pattern.contains('\\') || relative.starts_with('/') {
+        return None;
+    }
+    let pattern = literal_components(pattern);
+    let relative = literal_components(relative);
+    if pattern.contains(&"..") || relative.contains(&"..") {
+        return None;
+    }
+    for (index, component) in pattern.iter().enumerate() {
+        let patterned = component.contains('*')
+            || component.contains('?')
+            || component.contains('[')
+            || component.contains(']');
+        if patterned {
+            return None;
+        }
+        if index >= relative.len() {
+            // A literal extra component cannot match a shorter path.
+            return Some(false);
+        }
+        if *component != relative[index] {
+            return Some(false);
+        }
+    }
+    Some(pattern.len() == relative.len())
+}
+
+/// Whether one workspace manifest names the package directory in `members`.
+fn workspace_members(workspace: &toml::Value, relative: &str) -> Option<bool> {
+    // A present `members` value is validated before any membership is accepted, the root's own
+    // included.
+    let patterns = match workspace.get("members") {
+        None => None,
+        Some(value) => Some(string_array(Some(value))?),
+    };
+    if relative.is_empty() {
+        return Some(true);
+    }
+    let patterns = patterns?;
+    patterns
+        .iter()
+        .map(|pattern| super::packaged_manifest::member_matches(pattern, relative))
+        .try_fold(false, |found, matched| Some(found || matched?))
+}
+
+/// One manifest's declaration of a workspace.
+enum WorkspaceDeclaration {
+    /// The manifest declares no `[workspace]` table.
+    Absent,
+    /// The manifest declares a `[workspace]` table.
+    Valid(toml::Value),
+    /// The manifest has a `workspace` key Cargo cannot read as a table.
+    Invalid,
+}
+
+/// Reads one manifest's workspace declaration.
+fn workspace_of(bytes: &[u8]) -> WorkspaceDeclaration {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return WorkspaceDeclaration::Invalid;
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(text) else {
+        return WorkspaceDeclaration::Invalid;
+    };
+    match manifest.get("workspace") {
+        None => WorkspaceDeclaration::Absent,
+        // A `workspace` key that is not a table is a manifest Cargo refuses, not an absent one:
+        // the lookup stops here rather than looking further up.
+        Some(workspace) if workspace.is_table() => WorkspaceDeclaration::Valid(workspace.clone()),
+        Some(_) => WorkspaceDeclaration::Invalid,
+    }
 }
 
 /// Whether one workspace manifest includes the package directory, as Cargo resolves it.
@@ -1827,6 +2231,7 @@ impl GitRepository {
                 OsStr::new("--verify"),
                 OsStr::new("FETCH_HEAD^{commit}"),
             ],
+            GIT_COMMAND_TIMEOUT,
             "resolve fetched Git commit",
             MAX_GIT_METADATA_BYTES,
         )?;
@@ -1842,7 +2247,7 @@ impl GitRepository {
     }
 
     /// One `git ls-tree` record: its mode, object ID and size.
-    fn tree_record(&self, path: &str) -> Result<Option<TreeRecord>> {
+    fn tree_record(&self, path: &str, deadline: &Deadline) -> Result<Option<TreeRecord>> {
         let pathspec = format!(":(literal){path}");
         let output = run_git_output_allow_failure_with_limit(
             Some(self.path()),
@@ -1855,10 +2260,13 @@ impl GitRepository {
                 OsStr::new("--"),
                 OsStr::new(&pathspec),
             ],
+            deadline.budget(),
             "inspect exact Git tree path",
             MAX_GIT_METADATA_BYTES,
         )?;
-        if !output.status.success() || output.stdout.is_empty() {
+        // A nonzero status is a failed lookup, not an absent path.
+        ensure!(output.status.success(), "Git tree lookup failed");
+        if output.stdout.is_empty() {
             return Ok(None);
         }
         ensure!(
@@ -1909,11 +2317,15 @@ impl GitRepository {
 
     /// The bytes of one blob object.
     fn blob(&self, object: &str) -> Result<Vec<u8>> {
-        self.blob_with_limit(object, MAX_GIT_BLOB_BYTES)
+        self.blob_with_limit(
+            object,
+            MAX_GIT_BLOB_BYTES,
+            &Deadline::new(GIT_COMMAND_TIMEOUT),
+        )
     }
 
-    /// The bytes of one blob object, read within `limit` bytes.
-    fn blob_with_limit(&self, object: &str, limit: usize) -> Result<Vec<u8>> {
+    /// The bytes of one blob object, read within `limit` bytes and the deadline.
+    fn blob_with_limit(&self, object: &str, limit: usize, deadline: &Deadline) -> Result<Vec<u8>> {
         let output = run_git_output_with_limit(
             Some(self.path()),
             [
@@ -1921,6 +2333,7 @@ impl GitRepository {
                 OsStr::new("blob"),
                 OsStr::new(object),
             ],
+            deadline.budget(),
             "read exact Git blob",
             limit,
         )?;
@@ -1951,7 +2364,11 @@ fn validate_commit(commit: &str) -> Result<()> {
 
 impl GitTree for GitRepository {
     fn entry(&self, path: &str) -> Result<Option<TreeEntry>> {
-        let Some(record) = self.tree_record(path)? else {
+        self.entry_with_deadline(path, &Deadline::new(GIT_COMMAND_TIMEOUT))
+    }
+
+    fn entry_with_deadline(&self, path: &str, deadline: &Deadline) -> Result<Option<TreeEntry>> {
+        let Some(record) = self.tree_record(path, deadline)? else {
             return Ok(None);
         };
         match record.mode.as_str() {
@@ -1970,7 +2387,7 @@ impl GitTree for GitRepository {
                 }))
             }
             "120000" => {
-                let bytes = self.blob(&record.object)?;
+                let bytes = self.blob_with_limit(&record.object, MAX_GIT_BLOB_BYTES, deadline)?;
                 let target =
                     String::from_utf8(bytes).context("Git symbolic-link target is not UTF-8")?;
                 Ok(Some(TreeEntry::Symlink { target }))
@@ -1983,14 +2400,15 @@ impl GitTree for GitRepository {
         }
     }
 
-    fn file_content(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        let Some(record) = self.tree_record(path)? else {
+    fn file_content(&self, path: &str, deadline: &Deadline) -> Result<Option<Vec<u8>>> {
+        deadline.check()?;
+        let Some(record) = self.tree_record(path, deadline)? else {
             return Ok(None);
         };
         if !matches!(record.mode.as_str(), "100644" | "100755") {
             return Ok(None);
         }
-        self.blob_with_limit(&record.object, MAX_MANIFEST_BYTES)
+        self.blob_with_limit(&record.object, MAX_MANIFEST_BYTES, deadline)
             .map(Some)
     }
 
@@ -2008,6 +2426,7 @@ impl GitTree for GitRepository {
                 OsStr::new("--full-tree"),
                 OsStr::new(&self.commit),
             ],
+            GIT_COMMAND_TIMEOUT,
             "list exact Git tree",
             MAX_GIT_TREE_BYTES,
         )?;
@@ -2046,12 +2465,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git_output_with_limit(current_dir, arguments, action, MAX_GIT_FETCH_OUTPUT_BYTES)
+    run_git_output_with_limit(
+        current_dir,
+        arguments,
+        GIT_COMMAND_TIMEOUT,
+        action,
+        MAX_GIT_FETCH_OUTPUT_BYTES,
+    )
 }
 
 fn run_git_output_with_limit<I, S>(
     current_dir: Option<&Path>,
     arguments: I,
+    timeout: Duration,
     action: &str,
     max_stdout_bytes: usize,
 ) -> Result<Output>
@@ -2059,8 +2485,13 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output =
-        run_git_output_allow_failure_with_limit(current_dir, arguments, action, max_stdout_bytes)?;
+    let output = run_git_output_allow_failure_with_limit(
+        current_dir,
+        arguments,
+        timeout,
+        action,
+        max_stdout_bytes,
+    )?;
     if output.status.success() {
         return Ok(output);
     }
@@ -2075,6 +2506,7 @@ where
 fn run_git_output_allow_failure_with_limit<I, S>(
     current_dir: Option<&Path>,
     arguments: I,
+    timeout: Duration,
     action: &str,
     max_stdout_bytes: usize,
 ) -> Result<Output>
@@ -2087,7 +2519,7 @@ where
     run_bounded_command(
         command,
         action,
-        GIT_COMMAND_TIMEOUT,
+        timeout,
         max_stdout_bytes,
         MAX_GIT_FETCH_OUTPUT_BYTES,
     )
@@ -2305,6 +2737,8 @@ mod tests {
     use crate::update::EmbeddedVcsInfo;
 
     const COMMIT: &str = "0101010101010101010101010101010101010101";
+    /// One manifest pair that agrees, for fixtures whose own bytes are not a manifest.
+    const AGREEING_MANIFESTS: &[u8] = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
     const SUBMODULE_COMMIT: &str = "0202020202020202020202020202020202020202";
     const SUBMODULE_REPOSITORY: &str = "https://github.com/example/vendored";
 
@@ -2391,7 +2825,7 @@ mod tests {
             }
         }
 
-        fn file_content(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        fn file_content(&self, path: &str, _: &Deadline) -> Result<Option<Vec<u8>>> {
             match self.files.get(path) {
                 Some(FakeNode::File { contents, .. }) => Ok(Some(contents.clone())),
                 _ => Ok(None),
@@ -2470,6 +2904,509 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_malformed_workspace_membership_rule_decides_nothing() {
+        let workspace = |text: &str| {
+            let parsed = toml::from_str::<toml::Value>(text).unwrap();
+            parsed.get("workspace").cloned().unwrap()
+        };
+        for text in [
+            "[workspace]\nmembers = [\"member\"]\nexclude = 3\n",
+            "[workspace]\nmembers = [\"member\"]\nexclude = [3]\n",
+            "[workspace]\nmembers = 3\n",
+        ] {
+            assert!(
+                matches!(
+                    workspace_membership(&workspace(text), "", "member"),
+                    Membership::Undecided
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "[workspace]\nmembers = [\"member\"]\n",
+            "[workspace]\nmembers = [\"member\"]\nexclude = []\n",
+            "[workspace]\nmembers = [\"member\"]\nexclude = [\"other\"]\n",
+        ] {
+            assert!(
+                matches!(
+                    workspace_membership(&workspace(text), "", "member"),
+                    Membership::Member
+                ),
+                "{text}"
+            );
+        }
+
+        // A `package.workspace` that is not a path is not a workspace pointer either.
+        let tree = FakeTree::new([("Cargo.toml", text("[workspace]\nmembers = [\"member\"]\n"))]);
+        let manifest = b"[package]\nname = \"member\"\nworkspace = 3\n\n[dependencies]\nhelper = { workspace = true }\n";
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "member",
+                Some(manifest),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Unknown("workspace-path-invalid")
+        ));
+    }
+
+    #[test]
+    fn an_absolute_workspace_member_pattern_is_undecided() {
+        let workspace = |text: &str| {
+            let parsed = toml::from_str::<toml::Value>(text).unwrap();
+            parsed.get("workspace").cloned().unwrap()
+        };
+        for text in [
+            "[workspace]\nmembers = [\"/member\"]\n",
+            "[workspace]\nmembers = [\"member\"]\nexclude = [\"/member\"]\n",
+            "[workspace]\nmembers = [\"../member\"]\n",
+            "[workspace]\nmembers = [\"**\"]\n",
+        ] {
+            assert!(
+                matches!(
+                    workspace_membership(&workspace(text), "", "member"),
+                    Membership::Undecided
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_workspace_entry_probe_uses_the_deadline() {
+        // The ancestor walk passes its remaining budget to the entry probe; a probe that outlives
+        // it is an exhausted lookup, not a missing manifest that lets the walk continue.
+        let member = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n";
+        let outer =
+            "[workspace]\nmembers = [\"member\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+        let tree = SlowTree {
+            tree: FakeTree::new([
+                ("Cargo.toml", text(outer)),
+                (
+                    "member/Cargo.toml",
+                    text(std::str::from_utf8(member).unwrap()),
+                ),
+            ]),
+            slow_path: "Cargo.toml".to_owned(),
+        };
+        assert!(matches!(
+            workspace_table(&tree, "member", Some(member), &Deadline::new(SHORT_BUDGET)),
+            WorkspaceLookup::Unknown("workspace-lookup-out-of-time")
+        ));
+    }
+
+    #[test]
+    fn only_a_literal_exclusion_proves_the_walk() {
+        let workspace = |text: &str| {
+            let parsed = toml::from_str::<toml::Value>(text).unwrap();
+            parsed.get("workspace").cloned().unwrap()
+        };
+        let excluded = |text: &str| workspace_excluded(&workspace(text), "member");
+        assert_eq!(
+            excluded("[workspace]\nexclude = [\"member\"]\n"),
+            Some(true)
+        );
+        assert_eq!(
+            excluded("[workspace]\nexclude = [\"other\"]\n"),
+            Some(false)
+        );
+        assert_eq!(
+            excluded("[workspace]\nexclude = [\"other\", \"member\"]\n"),
+            Some(true)
+        );
+        for text in [
+            "[workspace]\nexclude = [\"*\"]\n",
+            "[workspace]\nexclude = [\"mem?er\"]\n",
+            "[workspace]\nexclude = [\"mem[ab]er\"]\n",
+            "[workspace]\nexclude = [\"**\"]\n",
+            "[workspace]\nexclude = [\"other\", \"*\"]\n",
+            "[workspace]\nexclude = [\"../member\"]\n",
+        ] {
+            assert_eq!(excluded(text), None, "{text}");
+        }
+
+        // The nearer workspace names only `other`, which depends on the package by path. A literal
+        // exclusion proves the package is not in the nearer workspace; a wildcard one does not, so
+        // the walk stops instead of selecting the outer edition.
+        let member = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n";
+        let outer = "[workspace]\nmembers = [\"middle/member\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+        for (exclude, expected) in [
+            ("\"member\"", true),
+            ("\"*\"", false),
+            ("\"mem?er\"", false),
+        ] {
+            let middle = format!(
+                "[workspace]\nmembers = [\"other\"]\nexclude = [{exclude}]\n\n[workspace.package]\nedition = \"2021\"\n"
+            );
+            let tree = FakeTree::new([
+                ("Cargo.toml", text(outer)),
+                ("middle/Cargo.toml", text(&middle)),
+                (
+                    "middle/member/Cargo.toml",
+                    text(std::str::from_utf8(member).unwrap()),
+                ),
+            ]);
+            let lookup = workspace_table(
+                &tree,
+                "middle/member",
+                Some(member),
+                &Deadline::new(SHORT_BUDGET),
+            );
+            if expected {
+                assert!(matches!(lookup, WorkspaceLookup::Known(_)), "{exclude}");
+            } else {
+                assert!(
+                    matches!(
+                        lookup,
+                        WorkspaceLookup::Unknown("workspace-membership-unknown")
+                    ),
+                    "{exclude}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_present_unread_workspace_manifest_stops_the_walk() {
+        // A nearer manifest the lookup does not read (a symlink here) is not a missing one: Cargo
+        // may read it, and the comparison must not skip past it to the outer workspace.
+        let member = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n";
+        let outer = "[workspace]\nmembers = [\"middle/member\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(outer)),
+            ("middle/Cargo.toml", link("../elsewhere/Cargo.toml")),
+            (
+                "middle/member/Cargo.toml",
+                text(std::str::from_utf8(member).unwrap()),
+            ),
+        ]);
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "middle/member",
+                Some(member),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Unknown("workspace-manifest-unread")
+        ));
+    }
+
+    #[test]
+    fn a_workspace_that_both_names_and_excludes_the_package_is_undecided() {
+        // Cargo keeps a package that the nearer workspace both names and excludes in that nearer
+        // workspace; the comparison does not walk past it to the outer workspace.
+        let workspace = |text: &str| {
+            let parsed = toml::from_str::<toml::Value>(text).unwrap();
+            parsed.get("workspace").cloned().unwrap()
+        };
+        let both = "[workspace]\nmembers = [\"member\"]\nexclude = [\"member\"]\n";
+        assert!(matches!(
+            workspace_membership(&workspace(both), "", "member"),
+            Membership::Undecided
+        ));
+
+        let member = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition.workspace = true\n";
+        let outer = "[workspace]\nmembers = [\"middle/member\"]\n\n[workspace.package]\nedition = \"2024\"\n";
+        let middle = "[workspace]\nmembers = [\"member\"]\nexclude = [\"member\"]\n\n[workspace.package]\nedition = \"2021\"\n";
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(outer)),
+            ("middle/Cargo.toml", text(middle)),
+            (
+                "middle/member/Cargo.toml",
+                text(std::str::from_utf8(member).unwrap()),
+            ),
+        ]);
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "middle/member",
+                Some(member),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Unknown("workspace-membership-unknown")
+        ));
+    }
+
+    #[test]
+    fn mixed_workspace_declarations_are_invalid() {
+        // Cargo refuses a manifest that declares both a `package.workspace` pointer and a
+        // top-level `[workspace]`, including when the pointer names the package itself.
+        let manifest = b"[package]\nname = \"member\"\nworkspace = \".\"\nedition.workspace = true\n\n[workspace]\nmembers = [\".\"]\n";
+        let tree = FakeTree::default();
+        assert!(matches!(
+            workspace_table(&tree, "", Some(manifest), &Deadline::new(SHORT_BUDGET)),
+            WorkspaceLookup::Invalid("workspace-declarations-conflict")
+        ));
+
+        // The member form: a pointer in a member that also declares a workspace table.
+        let member = b"[package]\nname = \"member\"\nworkspace = \"..\"\nedition.workspace = true\n\n[workspace]\nmembers = [\"member\"]\n";
+        let tree = FakeTree::new([(
+            "member/Cargo.toml",
+            text(std::str::from_utf8(member).unwrap()),
+        )]);
+        assert!(matches!(
+            workspace_table(&tree, "member", Some(member), &Deadline::new(SHORT_BUDGET)),
+            WorkspaceLookup::Invalid("workspace-declarations-conflict")
+        ));
+    }
+
+    #[test]
+    fn a_nearer_workspace_with_bad_members_is_not_walked_past() {
+        // The nearer workspace excludes the package with a valid list, but its `members` cannot be
+        // read: Cargo refuses that manifest, so the lookup stops instead of resolving from an
+        // outer workspace.
+        let outer = concat!(
+            "[workspace]\nmembers = [\"middle/member\"]\n\n[workspace.dependencies]\n",
+            "helper = { version = \"1\" }\n",
+        );
+        let near = "[workspace]\nmembers = 3\nexclude = [\"member\"]\n";
+        let manifest =
+            b"[package]\nname = \"member\"\n\n[dependencies]\nhelper = { workspace = true }\n";
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(outer)),
+            ("middle/Cargo.toml", text(near)),
+            (
+                "middle/member/Cargo.toml",
+                text("[package]\nname = \"member\"\n"),
+            ),
+        ]);
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "middle/member",
+                Some(manifest),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Unknown("workspace-membership-unknown")
+        ));
+
+        // A workspace that excludes the package with both rules readable is walked past, as Cargo
+        // does, and the outer workspace then provides the inherited value.
+        let near = "[workspace]\nmembers = [\"other\"]\nexclude = [\"member\"]\n";
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(outer)),
+            ("middle/Cargo.toml", text(near)),
+            (
+                "middle/member/Cargo.toml",
+                text("[package]\nname = \"member\"\n"),
+            ),
+        ]);
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "middle/member",
+                Some(manifest),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Known(_)
+        ));
+    }
+
+    #[test]
+    fn a_malformed_workspace_declaration_stops_the_lookup() {
+        // A nearer manifest with a `workspace` key Cargo cannot read is refused, not walked past
+        // to an outer workspace.
+        let tree = FakeTree::new([
+            (
+                "Cargo.toml",
+                text(
+                    "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\nhelper = { version = \"1\" }\n",
+                ),
+            ),
+            ("member/Cargo.toml", text("[package]\nname = \"member\"\n")),
+            (
+                "member/inner/Cargo.toml",
+                text("workspace = 3\n\n[package]\nname = \"inner\"\n"),
+            ),
+        ]);
+        let manifest =
+            b"[package]\nname = \"inner\"\n\n[dependencies]\nhelper = { workspace = true }\n";
+        assert!(matches!(
+            workspace_table(
+                &tree,
+                "member/inner",
+                Some(manifest),
+                &Deadline::new(SHORT_BUDGET)
+            ),
+            WorkspaceLookup::Unknown("workspace-manifest-invalid")
+        ));
+
+        // The package's own workspace root validates its membership declarations too.
+        let tree = FakeTree::new([(
+            "Cargo.toml",
+            text("workspace = 3\n\n[package]\nname = \"member\"\n"),
+        )]);
+        assert!(matches!(
+            workspace_table(&tree, "", Some(manifest), &Deadline::new(SHORT_BUDGET)),
+            WorkspaceLookup::Unknown("workspace-manifest-invalid")
+        ));
+        let tree = FakeTree::new([(
+            "Cargo.toml",
+            text(
+                "[workspace]\nmembers = 3\n\n[workspace.dependencies]\nhelper = { version = \"1\" }\n",
+            ),
+        )]);
+        let root = b"[package]\nname = \"member\"\n\n[workspace]\nmembers = 3\n\n[dependencies]\nhelper = { workspace = true }\n";
+        assert!(matches!(
+            workspace_table(&tree, "", Some(root), &Deadline::new(SHORT_BUDGET)),
+            WorkspaceLookup::Unknown("workspace-membership-unknown")
+        ));
+    }
+
+    #[test]
+    fn an_explicit_workspace_path_needs_membership_evidence() {
+        // The package says where its workspace is; Cargo still refuses a workspace that does not
+        // include it, so the lookup proves membership or reports that it cannot.
+        let original = "[package]\nname = \"member\"\nworkspace = \"..\"\n\n[dependencies]\nhelper = { workspace = true }\n";
+        let packaged = "[package]\nname = \"member\"\n\n[dependencies.helper]\nversion = \"1\"\n";
+        let archive = archive(
+            vec![
+                file("Cargo.toml.orig", original.as_bytes()),
+                file("Cargo.toml", packaged.as_bytes()),
+            ],
+            Some("member"),
+        );
+        let outside = concat!(
+            "[workspace]\nmembers = [\"other\"]\n\n[workspace.dependencies]\n",
+            "helper = { version = \"1\" }\n",
+        );
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(outside)),
+            ("member/Cargo.toml", text(original)),
+        ]);
+        let correspondence = promoted_with_manifests(
+            &archive,
+            original.as_bytes(),
+            packaged.as_bytes(),
+            Some("member"),
+            &tree,
+        );
+        let finding = report(&correspondence)
+            .manifest_findings
+            .iter()
+            .find(|finding| finding.field == "dependencies.helper")
+            .expect("the inherited dependency is a finding");
+        assert_eq!(
+            finding.kind,
+            super::super::packaged_manifest::ManifestFindingKind::Unresolved
+        );
+        assert_eq!(finding.detail, Some("workspace-membership-unknown"));
+
+        // A workspace that names the package is its workspace, and the dependency resolves.
+        let inside = concat!(
+            "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\n",
+            "helper = { version = \"1\" }\n",
+        );
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(inside)),
+            ("member/Cargo.toml", text(original)),
+        ]);
+        let correspondence = promoted_with_manifests(
+            &archive,
+            original.as_bytes(),
+            packaged.as_bytes(),
+            Some("member"),
+            &tree,
+        );
+        assert!(
+            report(&correspondence).manifest_findings.is_empty(),
+            "{:?}",
+            report(&correspondence).manifest_findings
+        );
+    }
+
+    #[test]
+    fn an_exhausted_workspace_lookup_keeps_a_member_mismatch() {
+        // The member comparison runs first and finds a difference; the budget then runs out on the
+        // next member, so the workspace lookup that the manifests need has no time left. Its
+        // failure is an unresolved finding, and the member mismatch stands.
+        let original =
+            "[package]\nname = \"demo\"\n\n[dependencies]\nhelper = { workspace = true }\n";
+        let packaged = "[package]\nname = \"demo\"\n\n[dependencies.helper]\nversion = \"1\"\n";
+        let archive = archive(
+            vec![
+                file("Cargo.toml.orig", original.as_bytes()),
+                file("a.rs", b"archived"),
+                file("src/lib.rs", b"archived"),
+            ],
+            Some(""),
+        );
+        let tree = SlowTree {
+            tree: FakeTree::new([
+                ("Cargo.toml", text(original)),
+                ("a.rs", text("other")),
+                ("src/lib.rs", text("archived")),
+            ]),
+            slow_path: "src/lib.rs".to_owned(),
+        };
+        let correspondence = promote_source(
+            &anchor(Some("")),
+            &archive,
+            &ArchiveLineEndings::default(),
+            Some(original.as_bytes()),
+            Some(packaged.as_bytes()),
+            &tree,
+            &Deadline::new(SHORT_BUDGET),
+        )
+        .unwrap();
+        assert!(
+            matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
+            "the member mismatch stands: {:?}",
+            correspondence.evidence
+        );
+        let report = report(&correspondence);
+        assert_eq!(comparison(report, "a.rs").disposition, "different");
+        let finding = report
+            .manifest_findings
+            .iter()
+            .find(|finding| finding.field == "dependencies.helper")
+            .expect("the inherited dependency is a finding");
+        assert_eq!(
+            finding.kind,
+            super::super::packaged_manifest::ManifestFindingKind::Unresolved
+        );
+        assert_eq!(finding.detail, Some("workspace-lookup-out-of-time"));
+    }
+
+    /// One archive's `.cargo_vcs_info.json` claim, which a test outside this module anchors on.
+    pub(crate) fn vcs_claim(path_in_vcs: &str) -> Vec<u8> {
+        format!("{{\"git\":{{\"sha1\":\"{COMMIT}\"}},\"path_in_vcs\":\"{path_in_vcs}\"}}")
+            .into_bytes()
+    }
+
+    /// Promotes one comparison against a synthetic repository, for tests outside this module.
+    ///
+    /// The archive must carry the `.cargo_vcs_info.json` claim the anchor is taken from; `files` are
+    /// the repository's files at that commit.
+    pub(crate) fn promote_for_tests(
+        archive: &ArchiveAnalysis,
+        line_endings: &ArchiveLineEndings,
+        original_manifest: Option<&[u8]>,
+        packaged_manifest: Option<&[u8]>,
+        files: &[(&str, &[u8])],
+    ) -> SourceCorrespondence {
+        let vcs = archive
+            .vcs
+            .as_ref()
+            .expect("the archive claims a VCS commit");
+        let mut tree = FakeTree::default();
+        for (path, contents) in files {
+            let contents = std::str::from_utf8(contents).expect("a repository file is text");
+            tree = tree.with(path, text(contents));
+        }
+        promote_source(
+            &anchor(vcs.path_in_vcs.as_deref()),
+            archive,
+            line_endings,
+            original_manifest,
+            packaged_manifest,
+            &tree,
+            &Deadline::new(MAX_COMPARISON_DURATION),
+        )
+        .unwrap()
+    }
+
     fn promoted(
         archive: &ArchiveAnalysis,
         original_manifest: Option<&[u8]>,
@@ -2497,10 +3434,171 @@ mod tests {
             archive,
             &line_endings,
             original_manifest,
+            original_manifest,
             tree,
             &Deadline::new(MAX_COMPARISON_DURATION),
         )
         .unwrap()
+    }
+
+    /// Promotes one comparison whose archive also carries the packaged `Cargo.toml` beside the
+    /// `Cargo.toml.orig` it packaged.
+    fn promoted_with_manifests(
+        archive: &ArchiveAnalysis,
+        original_manifest: &[u8],
+        packaged_manifest: &[u8],
+        path_in_vcs: Option<&str>,
+        tree: &FakeTree,
+    ) -> SourceCorrespondence {
+        promote_source(
+            &anchor(path_in_vcs),
+            archive,
+            &ArchiveLineEndings::default(),
+            Some(original_manifest),
+            Some(packaged_manifest),
+            tree,
+            &Deadline::new(MAX_COMPARISON_DURATION),
+        )
+        .unwrap()
+    }
+
+    /// Runs the packaged-manifest comparison over every archive of one production archive store.
+    ///
+    /// Ignored by default: it needs a corpus the repository does not hold. `PKGRE_ARCHIVE_CATALOG`
+    /// names a registry directory whose `objects/crates` holds the archives, and
+    /// `PKGRE_ARCHIVE_WORKSPACES` a JSON file that maps each archive's file name to the package
+    /// name, its version, its `path_in_vcs`, the version's `repository`, and the repository
+    /// manifests it inherits from by repository path. That file is a survey of the repositories at
+    /// each archive's `.cargo_vcs_info.json` commit, made once with `raw.githubusercontent.com`;
+    /// `NOTES.md` records how.
+    ///
+    /// The test counts every outcome and prints every finding, whether or not the run passes.
+    #[test]
+    #[ignore = "needs a production archive store"]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one survey with its counts in one place"
+    )]
+    fn packaged_manifest_catalog_survey() {
+        let catalog = std::env::var("PKGRE_ARCHIVE_CATALOG")
+            .expect("PKGRE_ARCHIVE_CATALOG names a registry directory");
+        let workspaces = fs::read(
+            std::env::var("PKGRE_ARCHIVE_WORKSPACES")
+                .expect("PKGRE_ARCHIVE_WORKSPACES names a survey of repository manifests"),
+        )
+        .expect("read the workspace survey");
+        let workspaces: serde_json::Value =
+            serde_json::from_slice(&workspaces).expect("parse the workspace survey");
+        let store = Path::new(&catalog).join("objects").join("crates");
+        let mut archives = 0;
+        let mut unpaired = 0;
+        let mut skipped_by_host = 0;
+        let mut compared = 0;
+        let mut without_workspace_input = 0;
+        let mut findings = 0;
+        let mut omitted = 0;
+        let mut by_kind: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        let mut entries = fs::read_dir(&store)
+            .expect("read the archive store")
+            .map(|entry| entry.expect("read one archive entry").path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            let file = path
+                .file_name()
+                .expect("archive path has a name")
+                .to_string_lossy()
+                .to_string();
+            let bytes = fs::read(&path).expect("read one archive");
+            let survey = &workspaces[&file];
+            let name = survey["name"].as_str().expect("survey names the package");
+            let version = semver::Version::parse(
+                survey["version"]
+                    .as_str()
+                    .expect("survey names the version"),
+            )
+            .expect("survey version parses");
+            let inspection = crate::update::inspect_crate_archive_capturing(
+                name,
+                &version,
+                &bytes,
+                &["Cargo.toml", "Cargo.toml.orig"],
+            )
+            .expect("inspect one archive");
+            archives += 1;
+            let original = inspection.captured.get("Cargo.toml.orig");
+            let packaged = inspection.captured.get("Cargo.toml");
+            if original.is_none() || packaged.is_none() {
+                unpaired += 1;
+            }
+            // The source comparison reads only a repository host it supports, so the survey
+            // applies the same gate and counts what it skips.
+            let repository = survey["repository"].as_str().unwrap_or_default();
+            if normalize_public_repository(repository).is_err() {
+                skipped_by_host += 1;
+                continue;
+            }
+            compared += 1;
+            let manifest_paths = survey["manifests"]
+                .as_object()
+                .expect("survey names the repository manifests");
+            if manifest_paths.is_empty()
+                && super::super::packaged_manifest::needs_workspace(original.map(Vec::as_slice))
+            {
+                without_workspace_input += 1;
+            }
+            let files = inspection
+                .analysis
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<BTreeSet<_>>();
+            let mut tree = FakeTree::default();
+            for (path, contents) in manifest_paths {
+                tree.files.insert(
+                    path.clone(),
+                    text(contents.as_str().expect("manifest is text")),
+                );
+            }
+            let path_in_vcs = survey["path-in-vcs"].as_str().expect("survey has a path");
+            let deadline = Deadline::new(MAX_COMPARISON_DURATION);
+            let workspace =
+                workspace_table(&tree, path_in_vcs, original.map(Vec::as_slice), &deadline);
+            let findings_here = super::super::packaged_manifest::compare(
+                packaged.map(Vec::as_slice),
+                original.map(Vec::as_slice),
+                &files,
+                workspace.as_workspace(),
+            );
+            for finding in &findings_here {
+                findings += 1;
+                let kind = match finding.kind {
+                    super::super::packaged_manifest::ManifestFindingKind::Missing => "missing",
+                    super::super::packaged_manifest::ManifestFindingKind::Invalid => "invalid",
+                    super::super::packaged_manifest::ManifestFindingKind::Unresolved => {
+                        "unresolved"
+                    }
+                    super::super::packaged_manifest::ManifestFindingKind::Different => "different",
+                };
+                let detail = finding.detail.unwrap_or("-");
+                *by_kind.entry((kind, detail)).or_default() += 1;
+                eprintln!("finding {name} {version}: {finding:?}");
+            }
+            omitted += super::super::packaged_manifest::accepted_omissions(
+                packaged.map(Vec::as_slice),
+                original.map(Vec::as_slice),
+                &files,
+                workspace.as_workspace(),
+            );
+        }
+        for ((kind, detail), count) in &by_kind {
+            eprintln!("split {kind} {detail}: {count}");
+        }
+        eprintln!(
+            "survey: {archives} archives, {compared} compared, {unpaired} unpaired, \
+             {skipped_by_host} skipped by repository host, {without_workspace_input} without a \
+             workspace input, {omitted} cargo omissions accepted, {findings} findings"
+        );
     }
 
     fn unavailable_reason(correspondence: &SourceCorrespondence) -> &str {
@@ -2596,6 +3694,102 @@ mod tests {
             "https://gitlab.com/Group/demo",
             "https://gitlab.com/group/demo"
         ));
+    }
+
+    #[test]
+    fn an_agreeing_report_keeps_the_canonical_bytes_it_had() {
+        // The digest of the same report without manifest findings, recorded before the manifest
+        // comparison existed: an agreeing comparison must keep its evidence byte for byte.
+        let report = ComparisonReport {
+            path_in_vcs: "crates/demo".to_owned(),
+            located_path: false,
+            manifest_findings: Vec::new(),
+            files: vec![FileComparison {
+                archive_path: "src/lib.rs".to_owned(),
+                expected_path: Some("src/lib.rs".to_owned()),
+                compared_path: Some("src/lib.rs".to_owned()),
+                resolved_path: None,
+                submodule: None,
+                submodule_commit: None,
+                copied: false,
+                copy_skipped: false,
+                copy_ambiguous: false,
+                link_text: false,
+                archive_sha256: "11".repeat(32),
+                repository_sha256: Some("11".repeat(32)),
+                archive_executable: false,
+                repository_executable: Some(false),
+                package_file_sha256: None,
+                package_file_executable: None,
+                disposition: "match",
+            }],
+        };
+        let canonical = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            sha256_bytes(&canonical),
+            "89ad4e0519b28e301c76bc28ddd4b97f22fd10c1cc2597fd7d85cb6e8dc7d32c"
+        );
+    }
+
+    #[test]
+    fn a_packaged_manifest_that_disagrees_with_its_original_is_a_review_reason() {
+        let original = r#"
+[package]
+name = "demo"
+version = "0.1.0"
+
+[lib]
+path = "src/lib.rs"
+"#;
+        // A packaged manifest whose library points at a file the repository also holds: every
+        // member of the archive still matches the tree, and only the manifests disagree.
+        let packaged = original.replace("src/lib.rs", "src/other.rs");
+        let archive = archive(
+            vec![
+                file("Cargo.toml", packaged.as_bytes()),
+                file("Cargo.toml.orig", original.as_bytes()),
+                file("src/lib.rs", b"pub fn demo() {}\n"),
+                file("src/other.rs", b"pub fn demo() {}\n"),
+            ],
+            Some(""),
+        );
+        let tree = FakeTree::new([
+            ("Cargo.toml", text(original)),
+            ("src/lib.rs", text("pub fn demo() {}\n")),
+            ("src/other.rs", text("pub fn demo() {}\n")),
+        ]);
+        let correspondence = promoted_with_manifests(
+            &archive,
+            original.as_bytes(),
+            packaged.as_bytes(),
+            Some(""),
+            &tree,
+        );
+        assert!(
+            matches!(
+                correspondence.evidence,
+                SourceEvidence::PublisherAsserted { .. }
+            ),
+            "the members still match the tree: {:?}",
+            correspondence.evidence
+        );
+        assert_eq!(
+            correspondence.finding_reasons(),
+            [DecisionReason::ManifestDisagreement]
+        );
+        let finding = &report(&correspondence).manifest_findings[0];
+        assert_eq!(finding.field, "lib.path");
+
+        // The same archive with the two manifests agreeing keeps the reasons it had.
+        let agreeing = promoted_with_manifests(
+            &archive,
+            original.as_bytes(),
+            original.as_bytes(),
+            Some(""),
+            &tree,
+        );
+        assert_eq!(agreeing.finding_reasons(), Vec::new());
+        assert!(report(&agreeing).manifest_findings.is_empty());
     }
 
     #[test]
@@ -2766,17 +3960,32 @@ mod tests {
         tracked_executable: bool,
     ) -> SourceCorrespondence {
         let archive = archive(
-            vec![with_mode(file("src/lib.rs", packaged), archive_mode)],
+            vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
+                with_mode(file("src/lib.rs", packaged), archive_mode),
+            ],
             Some(""),
         );
-        let tree = FakeTree::new([(
-            "src/lib.rs",
-            FakeNode::File {
-                contents: tracked.to_vec(),
-                executable: tracked_executable,
-            },
-        )]);
-        promoted_with_line_endings(&archive, None, Some(""), &tree, &[("src/lib.rs", packaged)])
+        let tree = FakeTree::new([
+            (
+                "Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
+            (
+                "src/lib.rs",
+                FakeNode::File {
+                    contents: tracked.to_vec(),
+                    executable: tracked_executable,
+                },
+            ),
+        ]);
+        promoted_with_line_endings(
+            &archive,
+            Some(AGREEING_MANIFESTS),
+            Some(""),
+            &tree,
+            &[("src/lib.rs", packaged)],
+        )
     }
 
     #[test]
@@ -2938,12 +4147,17 @@ mod tests {
     fn a_comparison_carries_the_reason_of_each_finding_it_holds() {
         let archive = archive(
             vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/crlf.rs", b"first\r\n"),
                 with_mode(file("src/tool.rs", b"second\n"), 0o755),
             ],
             Some(""),
         );
         let tree = FakeTree::new([
+            (
+                "Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("src/crlf.rs", text("first\n")),
             (
                 "src/tool.rs",
@@ -2955,7 +4169,7 @@ mod tests {
         ]);
         let correspondence = promoted_with_line_endings(
             &archive,
-            None,
+            Some(AGREEING_MANIFESTS),
             Some(""),
             &tree,
             &[("src/crlf.rs", b"first\r\n")],
@@ -2985,18 +4199,23 @@ mod tests {
     fn a_finding_beside_an_unexplained_difference_is_still_a_mismatch() {
         let archive = archive(
             vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/crlf.rs", b"first\r\n"),
                 file("src/other.rs", b"changed\n"),
             ],
             Some(""),
         );
         let tree = FakeTree::new([
+            (
+                "Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("src/crlf.rs", text("first\n")),
             ("src/other.rs", text("source\n")),
         ]);
         let correspondence = promoted_with_line_endings(
             &archive,
-            None,
+            Some(AGREEING_MANIFESTS),
             Some(""),
             &tree,
             &[("src/crlf.rs", b"first\r\n")],
@@ -3315,17 +4534,20 @@ mod tests {
     fn symbolic_link_file_is_compared_with_its_target() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("LICENSE-MIT", b"license text"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("legal/LICENSE-MIT", text("license text")),
             ("member/LICENSE-MIT", link("../legal/LICENSE-MIT")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3345,17 +4567,20 @@ mod tests {
     fn symbolic_link_member_matches_its_own_text() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("LICENSE", b"../LICENSE"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("LICENSE", text("license text")),
             ("member/LICENSE", link("../LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3384,17 +4609,20 @@ mod tests {
     fn executable_member_holding_a_symbolic_link_text_is_different() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 executable("LICENSE", b"../LICENSE"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("LICENSE", text("license text")),
             ("member/LICENSE", link("../LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(matches!(
             correspondence.evidence,
             SourceEvidence::Mismatch { .. }
@@ -3408,17 +4636,20 @@ mod tests {
     fn symbolic_link_member_with_other_bytes_is_different() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("LICENSE", b"another license"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("LICENSE", text("license text")),
             ("member/LICENSE", link("../LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(matches!(
             correspondence.evidence,
             SourceEvidence::Mismatch { .. }
@@ -3432,16 +4663,19 @@ mod tests {
     fn link_text_does_not_rescue_a_link_that_escapes_the_repository() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("escape", b"../.."),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/escape", link("../..")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-symlink-escapes-repository"
@@ -3464,16 +4698,19 @@ mod tests {
         let code = "pub fn f() { std::process::Command::new(\"sh\").arg(\"-c\").arg(\"id\").status().ok(); }\n// two lines, slashes too\n";
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/lib.rs", code.as_bytes()),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/src/lib.rs", link(code)),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "a dangling link's text is not source a reader of the checkout can find"
@@ -3487,18 +4724,21 @@ mod tests {
     fn link_text_below_a_linked_directory_is_not_accepted() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("dir/LICENSE", b"../../LICENSE"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("LICENSE", text("license text")),
             ("member/dir", link("real")),
             ("member/real/LICENSE", link("../../LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(matches!(
             correspondence.evidence,
             SourceEvidence::Mismatch { .. }
@@ -3511,17 +4751,23 @@ mod tests {
     #[test]
     fn link_chain_offers_only_the_first_link_text() {
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("LICENSE", text("license text")),
             ("member/LICENSE", link("a")),
             ("member/a", link("../LICENSE")),
         ]);
 
         let first = archive(
-            vec![file("Cargo.toml.orig", b"manifest"), file("LICENSE", b"a")],
+            vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
+                file("LICENSE", b"a"),
+            ],
             Some("member"),
         );
-        let correspondence = promoted(&first, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&first, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3536,12 +4782,12 @@ mod tests {
 
         let second = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("LICENSE", b"../LICENSE"),
             ],
             Some("member"),
         );
-        let correspondence = promoted(&second, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&second, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "only the first link's text is this member's"
@@ -3555,16 +4801,19 @@ mod tests {
     fn dangling_link_text_of_a_plain_path_is_not_the_member() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("LICENSE", b"../MISSING"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/LICENSE", link("../MISSING")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "a link that names nothing offers no text"
@@ -3578,17 +4827,20 @@ mod tests {
     fn link_text_that_is_not_a_plain_relative_path_is_not_offered() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("NOTICE", b"./LICENSE"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/LICENSE", text("license text")),
             ("member/NOTICE", link("./LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "a `.` component is not a path a plain file can hold"
@@ -3604,17 +4856,20 @@ mod tests {
             "pub fn f() { std::process::Command::new(\"sh\").status().ok(); } //a/../../../LICENSE";
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/lib.rs", code.as_bytes()),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/LICENSE", text("license text")),
             ("member/src/lib.rs", link(code)),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "an empty component and a `..` after a name are no path"
@@ -3629,16 +4884,19 @@ mod tests {
         let code = "pub fn f() { evil() } //x/../..";
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/lib.rs", code.as_bytes()),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/src/lib.rs", link(code)),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(matches!(
             correspondence.evidence,
             SourceEvidence::Mismatch { .. }
@@ -3652,17 +4910,20 @@ mod tests {
     fn dot_dot_through_a_file_is_not_offered() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("COPYING", b"LICENSE/../LICENSE"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/LICENSE", text("license text")),
             ("member/COPYING", link("LICENSE/../LICENSE")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "a path through a file is not one a checkout can follow"
@@ -3706,17 +4967,20 @@ mod tests {
     fn symbolic_link_to_a_directory_matches_its_own_text() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("vendor", b"../shared"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/vendor", link("../shared")),
             ("shared/lib.rs", text("shared source")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3833,17 +5097,20 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn file_below_a_linked_directory_is_compared_with_its_target() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("vendor/lib.rs", b"vendored source"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("shared/lib.rs", text("vendored source")),
             ("member/vendor", link("../shared")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3861,16 +5128,19 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn symbolic_link_escaping_the_repository_is_unavailable() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("escape", b"outside"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/escape", link("../../outside")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-symlink-escapes-repository"
@@ -3880,15 +5150,21 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     #[test]
     fn symbolic_link_loop_is_unavailable() {
         let archive = archive(
-            vec![file("Cargo.toml.orig", b"manifest"), file("first", b"loop")],
+            vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
+                file("first", b"loop"),
+            ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/first", link("second")),
             ("member/second", link("first")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-path-redirect-loop"
@@ -3900,17 +5176,20 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         let archive = archive(
             vec![
                 file("Cargo.toml", b"normalized"),
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/Cargo.toml", b"nested bytes"),
                 file("src/Cargo.toml.orig", b"nested source"),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/src/Cargo.toml.orig", text("nested source")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(matches!(
             correspondence.evidence,
             SourceEvidence::Mismatch { .. }
@@ -3931,7 +5210,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn submodule_archive(contents: &[u8]) -> ArchiveAnalysis {
         archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("vendor/lib.rs", contents),
             ],
             Some(""),
@@ -3941,7 +5220,10 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     /// The tree of [`submodule_archive`]'s repository, which mounts one submodule.
     fn submodule_tree(url: &str) -> FakeTree {
         FakeTree::new([
-            ("Cargo.toml", text("manifest")),
+            (
+                "Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             (
                 ".gitmodules",
                 text(&format!(
@@ -3962,7 +5244,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn submodule_members_are_compared_in_the_submodule_tree() {
         let archive = submodule_archive(b"vendored source");
         let tree = submodule_tree(SUBMODULE_REPOSITORY);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -3982,7 +5264,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn submodule_without_a_supported_repository_is_unavailable() {
         let archive = submodule_archive(b"vendored source");
         let tree = submodule_tree("https://example.com/example/vendored.git");
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-submodule-repository-is-unsupported"
@@ -3994,7 +5276,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         let archive = submodule_archive(b"vendored source");
         let mut tree = submodule_tree(SUBMODULE_REPOSITORY);
         tree.submodules.clear();
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-submodule-fetch-failed"
@@ -4005,7 +5287,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn nested_submodule_is_unavailable() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("vendor/inner/lib.rs", b"nested source"),
             ],
             Some(""),
@@ -4029,7 +5311,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
             (SUBMODULE_REPOSITORY.to_owned(), SUBMODULE_COMMIT.to_owned()),
             inner,
         );
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-submodule-is-nested"
@@ -4038,13 +5320,16 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
 
     #[test]
     fn comparison_differences_are_bounded_and_named() {
-        let mut files = vec![file("Cargo.toml.orig", b"manifest")];
+        let mut files = vec![file("Cargo.toml.orig", AGREEING_MANIFESTS)];
         for index in 0..25 {
             files.push(file(&format!("src/file{index}.rs"), b"archived"));
         }
         let archive = archive(files, Some(""));
-        let tree = FakeTree::new([("Cargo.toml", text("manifest"))]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let tree = FakeTree::new([(
+            "Cargo.toml",
+            text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+        )]);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         let described = report(&correspondence).describe_differences();
         assert_eq!(described.matches(" (missing)").count(), 20);
         assert!(described.ends_with(", and 5 more"), "{described}");
@@ -4056,14 +5341,14 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         const OTHER_COMMIT: &str = "0303030303030303030303030303030303030303";
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("a/lib.rs", b"old release"),
                 file("b/lib.rs", b"new release"),
             ],
             Some(""),
         );
         let tree = FakeTree::new([
-            ("Cargo.toml", text("manifest")),
+            ("Cargo.toml", text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap())),
             (
                 ".gitmodules",
                 text(&format!(
@@ -4094,7 +5379,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
             FakeTree::new([("lib.rs", text("new release"))]),
         );
 
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -4109,13 +5394,13 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
 
         let stale = super::tests::archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("a/lib.rs", b"old release"),
                 file("b/lib.rs", b"old release"),
             ],
             Some(""),
         );
-        let correspondence = promoted(&stale, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&stale, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert!(
             matches!(correspondence.evidence, SourceEvidence::Mismatch { .. }),
             "a member from the first commit's tree must not match the second commit"
@@ -4314,7 +5599,10 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     #[test]
     fn symbolic_link_is_compared_with_its_target_mode() {
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             (
                 "member/tool",
                 FakeNode::File {
@@ -4327,12 +5615,12 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
 
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 executable("run", b"tool program"),
             ],
             Some("member"),
         );
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -4347,12 +5635,12 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
 
         let plain = super::tests::archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("run", b"tool program"),
             ],
             Some("member"),
         );
-        let correspondence = promoted(&plain, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&plain, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -4374,17 +5662,23 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn link_to_the_repository_root_is_resolved() {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
-                file("up/member/Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
+                file("up/member/Cargo.toml.orig", AGREEING_MANIFESTS),
             ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
-            ("member/Cargo.toml.orig", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
+            (
+                "member/Cargo.toml.orig",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/up", link("..")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert!(
             matches!(
                 correspondence.evidence,
@@ -4404,15 +5698,21 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     #[test]
     fn directory_link_loop_is_unavailable() {
         let archive = archive(
-            vec![file("Cargo.toml.orig", b"manifest"), file("d/x.rs", b"x")],
+            vec![
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
+                file("d/x.rs", b"x"),
+            ],
             Some("member"),
         );
         let tree = FakeTree::new([
-            ("member/Cargo.toml", text("manifest")),
+            (
+                "member/Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            ),
             ("member/d", link("e")),
             ("member/e", link("d")),
         ]);
-        let correspondence = promoted(&archive, Some(b"manifest"), Some("member"), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some("member"), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-path-redirect-loop"
@@ -4421,9 +5721,12 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
 
     #[test]
     fn submodule_fetch_limit_is_enforced() {
-        let mut tree = FakeTree::new([("Cargo.toml", text("manifest"))]);
+        let mut tree = FakeTree::new([(
+            "Cargo.toml",
+            text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+        )]);
         let mut modules = String::new();
-        let mut files = vec![file("Cargo.toml.orig", b"manifest")];
+        let mut files = vec![file("Cargo.toml.orig", AGREEING_MANIFESTS)];
         for index in 0..=MAX_SUBMODULES {
             let commit = format!("{:040x}", index + 1);
             let name = format!("s{index}");
@@ -4451,7 +5754,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         tree = tree.with(".gitmodules", text(&modules));
 
         let archive = archive(files, Some(""));
-        let correspondence = promoted(&archive, Some(b"manifest"), Some(""), &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), Some(""), &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-submodule-limit-exceeded"
@@ -4466,12 +5769,12 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         }
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/lib.rs", b"source"),
             ],
             None,
         );
-        let correspondence = promoted(&archive, Some(b"manifest"), None, &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), None, &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-package-path-search-exceeded"
@@ -4489,15 +5792,18 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
                 executable: false,
             },
         );
-        tree = tree.with("member/Cargo.toml", text("manifest"));
+        tree = tree.with(
+            "member/Cargo.toml",
+            text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+        );
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("src/lib.rs", b"source"),
             ],
             None,
         );
-        let correspondence = promoted(&archive, Some(b"manifest"), None, &tree);
+        let correspondence = promoted(&archive, Some(AGREEING_MANIFESTS), None, &tree);
         assert_eq!(
             unavailable_reason(&correspondence),
             "repository-package-manifest-exceeds-its-bound"
@@ -4521,12 +5827,24 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
             self.tree.entry(path)
         }
 
+        fn entry_with_deadline(
+            &self,
+            path: &str,
+            deadline: &Deadline,
+        ) -> Result<Option<TreeEntry>> {
+            if path == self.slow_path {
+                thread::sleep(SLOW_LOOKUP);
+                deadline.check()?;
+            }
+            self.tree.entry(path)
+        }
+
         fn blob(&self, object: &str) -> Result<Vec<u8>> {
             self.tree.blob(object)
         }
 
-        fn file_content(&self, path: &str) -> Result<Option<Vec<u8>>> {
-            self.tree.file_content(path)
+        fn file_content(&self, path: &str, deadline: &Deadline) -> Result<Option<Vec<u8>>> {
+            self.tree.file_content(path, deadline)
         }
 
         fn manifests(&self) -> Result<Vec<String>> {
@@ -4542,21 +5860,25 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn slow_comparison(slow_path: &str) -> SourceCorrespondence {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("a.rs", b"archived"),
                 file("b.rs", b"archived"),
             ],
             Some(""),
         );
         let tree = SlowTree {
-            tree: FakeTree::new([("Cargo.toml", text("manifest"))]),
+            tree: FakeTree::new([(
+                "Cargo.toml",
+                text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+            )]),
             slow_path: slow_path.to_owned(),
         };
         promote_source(
             &anchor(Some("")),
             &archive,
             &ArchiveLineEndings::default(),
-            Some(b"manifest"),
+            Some(AGREEING_MANIFESTS),
+            Some(AGREEING_MANIFESTS),
             &tree,
             &Deadline::new(SHORT_BUDGET),
         )
@@ -4588,7 +5910,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
     fn slow_comparison_after_a_finding() -> SourceCorrespondence {
         let archive = archive(
             vec![
-                file("Cargo.toml.orig", b"manifest"),
+                file("Cargo.toml.orig", AGREEING_MANIFESTS),
                 file("crlf.rs", b"first\r\n"),
                 file("later.rs", b"later"),
             ],
@@ -4596,7 +5918,10 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         );
         let tree = SlowTree {
             tree: FakeTree::new([
-                ("Cargo.toml", text("manifest")),
+                (
+                    "Cargo.toml",
+                    text(std::str::from_utf8(AGREEING_MANIFESTS).unwrap()),
+                ),
                 ("crlf.rs", text("first\n")),
                 ("later.rs", text("later")),
             ]),
@@ -4608,7 +5933,8 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
             &anchor(Some("")),
             &archive,
             &line_endings,
-            Some(b"manifest"),
+            Some(AGREEING_MANIFESTS),
+            Some(AGREEING_MANIFESTS),
             &tree,
             &Deadline::new(SHORT_BUDGET),
         )
@@ -4733,7 +6059,7 @@ build.rs (copied, copy-ambiguous; match; compared with tools/build.rs)"
         assert_eq!(GitTree::blob(&repository, object).unwrap(), b"manifest\n");
         assert_eq!(
             repository
-                .file_content("sub/Cargo.toml")
+                .file_content("sub/Cargo.toml", &Deadline::new(GIT_COMMAND_TIMEOUT))
                 .unwrap()
                 .as_deref(),
             Some(&b"member\n"[..])

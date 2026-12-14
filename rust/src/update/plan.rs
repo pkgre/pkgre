@@ -229,6 +229,10 @@ pub enum DecisionReason {
     /// Promoted source correspondence differs only in the executable bit; Cargo ignores it, but a
     /// build step can run a file only when it is set.
     SourceFileMode,
+    /// The packaged `Cargo.toml` disagrees with the `Cargo.toml.orig` it was packaged with on a
+    /// field that decides a build. Cargo builds from the packaged manifest, so the reviewer reads
+    /// the named fields rather than only the manifest the archive's own `.orig` matches.
+    ManifestDisagreement,
     /// Exact non-implicit identity was explicitly requested.
     ExplicitCandidate,
 }
@@ -969,6 +973,7 @@ fn validate_decision(candidate: &UpdateCandidate) -> Result<()> {
                 | DecisionReason::SourceUnavailable
                 | DecisionReason::SourceLineEndings
                 | DecisionReason::SourceFileMode
+                | DecisionReason::ManifestDisagreement
         )
     });
     let expected = if blocked {

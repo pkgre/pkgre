@@ -14,6 +14,7 @@ use semver::Version;
 use serde_json::json;
 
 use super::inspect::InspectionResolver;
+use super::source::vcs_claim;
 use super::workflow::PlannerResolver;
 use super::{
     AdmissionEvidence, AdmissionManifest, AdmissionRequest, DecisionReason, PackageActivity,
@@ -887,6 +888,12 @@ impl FixturePackage {
         self
     }
 
+    /// Builds the archive from the given members instead of one file.
+    fn with_members(mut self, members: &[(&str, &[u8])]) -> Self {
+        self.archive = crate_archive_members(&self.name, &self.version, members);
+        self
+    }
+
     fn with_yanked(mut self, yanked: bool) -> Self {
         self.yanked = yanked;
         self
@@ -936,6 +943,7 @@ impl FixturePackage {
 
 struct FixtureResolver {
     packages: BTreeMap<(String, Version), FixturePackage>,
+    source_files: Option<Vec<(String, Vec<u8>)>>,
     history_calls: Cell<usize>,
     archive_calls: Cell<usize>,
     source_calls: Cell<usize>,
@@ -952,6 +960,7 @@ impl FixtureResolver {
                 .into_iter()
                 .map(|package| ((package.name.clone(), package.version.clone()), package))
                 .collect(),
+            source_files: None,
             history_calls: Cell::new(0),
             archive_calls: Cell::new(0),
             source_calls: Cell::new(0),
@@ -960,6 +969,17 @@ impl FixtureResolver {
             fail_archive_for: Vec::new(),
             fail_lock_for: None,
         }
+    }
+
+    /// Gives the fixture a public repository, so source correspondence runs against it.
+    fn with_source(mut self, files: &[(&str, &[u8])]) -> Self {
+        self.source_files = Some(
+            files
+                .iter()
+                .map(|(path, contents)| ((*path).to_owned(), contents.to_vec()))
+                .collect(),
+        );
+        self
     }
 
     fn with_history_failure(mut self, name: &str) -> Self {
@@ -1038,18 +1058,32 @@ impl PlannerResolver for FixtureResolver {
 
     fn source(
         &self,
-        _: &super::ArchiveAnalysis,
-        _: &super::ArchiveLineEndings,
-        _: Option<&[u8]>,
+        archive: &super::ArchiveAnalysis,
+        line_endings: &super::ArchiveLineEndings,
+        original_manifest: Option<&[u8]>,
+        packaged_manifest: Option<&[u8]>,
         _: Option<&super::ApiVersionEvidence>,
     ) -> Result<SourceCorrespondence> {
         self.source_calls.set(self.source_calls.get() + 1);
-        Ok(SourceCorrespondence {
-            evidence: SourceEvidence::Unavailable {
-                reason: "fixture-no-public-source".to_owned(),
-            },
-            comparison: None,
-        })
+        let Some(source_files) = &self.source_files else {
+            return Ok(SourceCorrespondence {
+                evidence: SourceEvidence::Unavailable {
+                    reason: "fixture-no-public-source".to_owned(),
+                },
+                comparison: None,
+            });
+        };
+        let files = source_files
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_slice()))
+            .collect::<Vec<_>>();
+        Ok(super::source::promote_for_tests(
+            archive,
+            line_endings,
+            original_manifest,
+            packaged_manifest,
+            &files,
+        ))
     }
 }
 
@@ -1182,10 +1216,30 @@ fn write_registry(root: &Path, name: &str, download: &str, categories: &str) {
 }
 
 fn crate_archive(name: &str, version: &Version, relative_path: &str, contents: &[u8]) -> Vec<u8> {
+    crate_archive_members(name, version, &[(relative_path, contents)])
+}
+
+/// One `.crate` archive of the given members, in the order given.
+fn crate_archive_members(name: &str, version: &Version, members: &[(&str, &[u8])]) -> Vec<u8> {
     const BLOCK: usize = 512;
-    let path = format!("{name}-{version}/{relative_path}");
+    let mut tar = Vec::new();
+    for (relative_path, contents) in members {
+        tar.extend_from_slice(&crate_member(
+            &format!("{name}-{version}/{relative_path}"),
+            contents,
+        ));
+    }
+    tar.resize(tar.len() + BLOCK * 2, 0);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&tar).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// One tar header and body of one archive member.
+fn crate_member(path: &str, contents: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 512;
     let mut header = [0_u8; BLOCK];
-    set_string(&mut header[..100], &path);
+    set_string(&mut header[..100], path);
     set_octal(&mut header[100..108], 0o644);
     set_octal(&mut header[108..116], 0);
     set_octal(&mut header[116..124], 0);
@@ -1197,13 +1251,10 @@ fn crate_archive(name: &str, version: &Version, relative_path: &str, contents: &
     header[263..265].copy_from_slice(b"00");
     let checksum = header.iter().map(|byte| u64::from(*byte)).sum();
     set_octal(&mut header[148..156], checksum);
-    let mut tar = header.to_vec();
-    tar.extend_from_slice(contents);
-    tar.resize(tar.len() + (BLOCK - contents.len() % BLOCK) % BLOCK, 0);
-    tar.resize(tar.len() + BLOCK * 2, 0);
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&tar).unwrap();
-    encoder.finish().unwrap()
+    let mut member = header.to_vec();
+    member.extend_from_slice(contents);
+    member.resize(member.len() + (BLOCK - contents.len() % BLOCK) % BLOCK, 0);
+    member
 }
 
 fn set_string(field: &mut [u8], value: &str) {
@@ -1584,6 +1635,153 @@ fn exact_batch_omits_blocked_candidates_from_its_template() {
     let manifest = load_admission_manifest(&output).unwrap();
     assert_eq!(manifest.entries.len(), 1);
     assert_eq!(manifest.entries[0].name, "alpha");
+}
+
+/// One faithful package manifest and the source file it names.
+const FAITHFUL_MANIFESTS: &str = "\
+[package]
+name = \"demo\"
+version = \"1.0.0\"
+
+[lib]
+path = \"src/lib.rs\"
+";
+const LIB_SOURCE: &[u8] = b"pub fn demo() {}\n";
+
+/// One fixture whose archive holds `members` and whose repository holds `files`.
+fn manifest_fixture(members: &[(&str, &[u8])], files: &[(&str, &[u8])]) -> FixtureResolver {
+    FixtureResolver::new(vec![
+        FixturePackage::new(
+            "demo",
+            "1.0.0",
+            "Cargo.toml.orig",
+            FAITHFUL_MANIFESTS.as_bytes(),
+        )
+        .with_members(members),
+    ])
+    .with_source(files)
+}
+
+/// Plans the one exact request the manifest fixtures hold.
+fn plan_manifest_fixture(
+    temporary: &Path,
+    stem: &str,
+    fixture: &FixtureResolver,
+) -> (PathBuf, PathBuf, super::UpdatePlan) {
+    let catalog_root = temporary.join(stem);
+    write_catalog(&catalog_root, &["demo"]);
+    lock::reconcile(&catalog_root).unwrap();
+    let manifest_path = temporary.join(format!("{stem}.toml"));
+    let plan = plan_exact_update_with(
+        &catalog_root,
+        "demo",
+        &Version::parse("1.0.0").unwrap(),
+        &manifest_path,
+        fixture,
+        UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    (catalog_root, manifest_path, plan)
+}
+
+#[test]
+fn a_packaged_manifest_that_disagrees_with_its_original_is_reviewed_and_not_blocked() {
+    let temporary = TemporaryDirectory::new("pkgre-packaged-manifest");
+    // The packaged library points at another file the repository also holds, so every member still
+    // matches the tree and only the manifests disagree.
+    let claim = vcs_claim("");
+    let tampered = FAITHFUL_MANIFESTS.replace("src/lib.rs", "src/other.rs");
+    let fixture = manifest_fixture(
+        &[
+            (".cargo_vcs_info.json", &claim),
+            ("Cargo.toml", tampered.as_bytes()),
+            ("Cargo.toml.orig", FAITHFUL_MANIFESTS.as_bytes()),
+            ("src/lib.rs", LIB_SOURCE),
+            ("src/other.rs", LIB_SOURCE),
+        ],
+        &[
+            ("Cargo.toml", FAITHFUL_MANIFESTS.as_bytes()),
+            ("src/lib.rs", LIB_SOURCE),
+            ("src/other.rs", LIB_SOURCE),
+        ],
+    );
+    let (catalog_root, manifest_path, plan) =
+        plan_manifest_fixture(temporary.path(), "tampered", &fixture);
+    let candidate = &plan.candidates[0];
+    assert!(
+        candidate
+            .reasons
+            .contains(&DecisionReason::ManifestDisagreement),
+        "reasons: {:?}",
+        candidate.reasons
+    );
+    assert_eq!(candidate.decision, UpdateDecision::ReviewRequired);
+    assert!(matches!(
+        candidate.source,
+        SourceEvidence::PublisherAsserted { .. }
+    ));
+
+    // The machine plan names the reason; the compact admission template carries no machine facts,
+    // so it does not.
+    let plan_path = temporary.path().join("plan.toml");
+    fs::write(&plan_path, super::serialize_update_plan(&plan).unwrap()).unwrap();
+    let text = fs::read_to_string(&plan_path).unwrap();
+    assert!(text.contains("manifest-disagreement"), "plan: {text}");
+    assert_eq!(super::load_update_plan(&plan_path).unwrap(), plan);
+    let template = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !template.contains("manifest-disagreement"),
+        "template: {template}"
+    );
+    apply_admission_manifest_with(
+        &catalog_root,
+        &manifest_path,
+        &fixture,
+        &fixture,
+        &UtcTimestamp::now().unwrap(),
+    )
+    .unwrap();
+    let mut locks = fs::read_dir(catalog_root.join("admissions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .collect::<Vec<_>>();
+    locks.sort();
+    assert_eq!(locks.len(), 1, "admissions: {locks:?}");
+    let lock = fs::read_to_string(&locks[0]).unwrap();
+    assert!(lock.contains("manifest-disagreement"), "lock: {lock}");
+}
+
+#[test]
+fn an_archive_whose_two_manifests_agree_keeps_the_decision_its_other_reasons_give() {
+    let temporary = TemporaryDirectory::new("pkgre-packaged-manifest-agreeing");
+    let claim = vcs_claim("");
+    let fixture = manifest_fixture(
+        &[
+            (".cargo_vcs_info.json", &claim),
+            ("Cargo.toml", FAITHFUL_MANIFESTS.as_bytes()),
+            ("Cargo.toml.orig", FAITHFUL_MANIFESTS.as_bytes()),
+            ("src/lib.rs", LIB_SOURCE),
+        ],
+        &[
+            ("Cargo.toml", FAITHFUL_MANIFESTS.as_bytes()),
+            ("src/lib.rs", LIB_SOURCE),
+        ],
+    );
+    let (_, _, plan) = plan_manifest_fixture(temporary.path(), "agreeing", &fixture);
+    let candidate = &plan.candidates[0];
+    assert!(
+        !candidate
+            .reasons
+            .contains(&DecisionReason::ManifestDisagreement),
+        "reasons: {:?}",
+        candidate.reasons
+    );
+    assert!(candidate.reasons.contains(&DecisionReason::NewPackage));
+    assert_eq!(candidate.decision, UpdateDecision::ReviewRequired);
 }
 
 #[test]
